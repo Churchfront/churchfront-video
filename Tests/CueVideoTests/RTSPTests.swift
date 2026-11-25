@@ -239,3 +239,42 @@ final class TrackMotionTests: XCTestCase {
         XCTAssertEqual(AutoTracker.sentSpeed([], from: t0, to: t0.addingTimeInterval(1)).pan, 0)
     }
 }
+
+final class CameraStepAndFocusTests: XCTestCase {
+    /// Tracking asks for the step whose measured speed is nearest; settling, anything under
+    /// half the slowest is a stop, and correcting, it's at least the slowest.
+    func testSpeedStepsUseTheMeasuredSpeeds() {
+        let u = VISCAUnits.ptzOptics
+        XCTAssertEqual(u.step(2.3, tilt: false).step, 2)            // 2.22°/s is nearest
+        XCTAssertEqual(u.step(0.6, tilt: false).step, 0)            // under half of 1.74: stop
+        XCTAssertEqual(u.step(0.6, tilt: false, atLeastSlowest: true).step, 1)
+        XCTAssertEqual(u.step(1.0, tilt: false).rate, 1.74, accuracy: 0.001)
+        XCTAssertEqual(u.step(500, tilt: false).step, 24)
+        XCTAssertEqual(u.step(500, tilt: true).step, 20)
+        XCTAssertEqual(u.step(0, tilt: false, atLeastSlowest: true).step, 0)
+    }
+
+    /// A sharp picture scores higher than the same picture blurred.
+    func testSharpnessPrefersTheSharpPicture() throws {
+        func picture(blur: Bool) throws -> CGImage {
+            let w = 640, h = 360
+            let ctx = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            ctx.setFillColor(gray: 0.2, alpha: 1); ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            ctx.setFillColor(gray: 0.9, alpha: 1)
+            for i in stride(from: 0, to: w, by: 16) { ctx.fill(CGRect(x: i, y: 0, width: 8, height: h)) }
+            let img = try XCTUnwrap(ctx.makeImage())
+            guard blur else { return img }
+            // Blur by shrinking and growing back.
+            let small = try XCTUnwrap(CGContext(data: nil, width: w / 8, height: h / 8, bitsPerComponent: 8, bytesPerRow: 0,
+                                                space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            small.interpolationQuality = .high; small.draw(img, in: CGRect(x: 0, y: 0, width: w / 8, height: h / 8))
+            let big = try XCTUnwrap(CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                              space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            big.interpolationQuality = .high; big.draw(try XCTUnwrap(small.makeImage()), in: CGRect(x: 0, y: 0, width: w, height: h))
+            return try XCTUnwrap(big.makeImage())
+        }
+        XCTAssertGreaterThan(PictureFocus.sharpness(try picture(blur: false)), 2 * PictureFocus.sharpness(try picture(blur: true)))
+        XCTAssertEqual(PictureFocus.positions(in: 0...1600, count: 9), [0, 200, 400, 600, 800, 1000, 1200, 1400, 1600])
+    }
+}

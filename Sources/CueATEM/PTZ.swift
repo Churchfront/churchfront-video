@@ -336,6 +336,10 @@ protocol PTZLink: AnyObject {
     func readShotPosition(_ done: @escaping (PTZPosition?) -> Void)
     /// Only the zoom, as the horizontal angle of view in hundredths of a degree (as readPosition gives it).
     func readZoom(_ done: @escaping (Int?) -> Void)
+    /// Focus by position, for focusing from the picture: read it, or go straight to one (in
+    /// manual focus). Nil from readFocus when the camera can't say (Canon).
+    func readFocus(_ done: @escaping (Int?) -> Void)
+    func setFocus(_ position: Int)
     /// Move straight to a saved position.
     func goTo(_ p: PTZPosition)
     /// Delete a preset stored on the camera itself. Calls back with nil when it worked, or why not.
@@ -351,6 +355,8 @@ protocol PTZLink: AnyObject {
 extension PTZLink {
     func readShotPosition(_ done: @escaping (PTZPosition?) -> Void) { readPosition(done) }
     func readZoom(_ done: @escaping (Int?) -> Void) { readPosition { done($0?.zoom) } }
+    func readFocus(_ done: @escaping (Int?) -> Void) { done(nil) }
+    func setFocus(_ position: Int) {}
 }
 
 /// One pan/tilt drive command's trip: handed to the link, written to the socket, and
@@ -386,6 +392,24 @@ public struct VISCAUnits {
     public var gainMax = 0
     /// Color temperature: position 0 is kelvinBase, each step kelvinStep more, up to kelvinTop.
     public var kelvinBase = 2500, kelvinStep = 100, kelvinTop = 8000
+    /// How fast the camera really turns at each pan step (1 to 24) and tilt step (1 to 20),
+    /// in degrees a second, measured. VISCA only offers these steps, so auto tracking asks
+    /// for the step nearest the speed it wants and knows the speed it will really get.
+    public var panSpeeds: [Double] = []
+    public var tiltSpeeds: [Double] = []
+
+    /// The step nearest a speed (degrees a second), and that step's real speed. Step 0 (no
+    /// move) for anything under half the slowest step, unless `atLeastSlowest`, which gives
+    /// the slowest step for any speed above nothing.
+    public func step(_ degPerSec: Double, tilt: Bool, atLeastSlowest: Bool = false) -> (step: Int, rate: Double) {
+        let table = tilt ? tiltSpeeds : panSpeeds
+        let v = abs(degPerSec)
+        guard let slowest = table.first, v > 0 else { return (0, 0) }
+        if v < slowest / 2 { return atLeastSlowest ? (1, slowest) : (0, 0) }
+        var best = 0
+        for i in table.indices where abs(table[i] - v) < abs(table[best] - v) { best = i }
+        return (best + 1, table[best])
+    }
 
     public func position(of value: Int, in table: [Int: Int]) -> Int? { table.first { $0.value == value }?.key }
 
@@ -403,7 +427,13 @@ public struct VISCAUnits {
         shutter: [1: 30, 2: 60, 3: 90, 4: 100, 5: 125, 6: 180, 7: 250, 8: 350, 9: 500, 10: 725, 11: 1000,
                   12: 1500, 13: 2000, 14: 3000, 15: 4000, 16: 6000, 17: 10000],
         iris: [1: 1100, 2: 960, 3: 800, 4: 680, 5: 560, 6: 480, 7: 400, 8: 340, 9: 280, 10: 240, 11: 200, 12: 180],
-        gainMax: 14)
+        gainMax: 14,
+        // Measured on River Run's Cam 4 (PTZOptics 30X HD), 2026-11-25: each step run for two
+        // lengths of time, so starting and stopping cancel out. The same at wide and tele zoom.
+        // Tilt steps 1 to 4, 6, 8, 12, 16 and 20 were measured; the rest match pan below 16
+        // (as every measured one did) and are interpolated above it.
+        panSpeeds: [1.74, 2.22, 2.99, 4.24, 5.83, 7.71, 9.86, 12.43, 14.86, 18.61, 22.22, 26.67, 30.42, 35, 40.83, 45.28, 50.56, 56.53, 62.78, 70.14, 74.86, 83.75, 88.61, 91.53],
+        tiltSpeeds: [1.67, 2.22, 2.99, 4.31, 5.83, 7.78, 9.86, 12.29, 14.86, 18.61, 22.22, 26.81, 30.42, 35, 40.83, 46.11, 49.34, 52.57, 55.8, 59.03])
 
     public func fov(zoom: Int) -> Double {
         wideFOV * pow(1 / zoomRatio, min(1, max(0, Double(zoom) / zoomMax)))
@@ -457,9 +487,10 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
-        var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
+    private enum Inq { case panTilt, zoom, focus, aeMode, shutter, iris, gain, wbMode, colorTemp
+        var length: Int { switch self { case .panTilt: return 11; case .zoom, .focus, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
+    private var focusWaiters: [(Int?) -> Void] = []
     private var pending: [(kind: Inq, at: Date)] = []
     private let units = VISCAUnits.ptzOptics
     // The exposure being read, and the last one read.
@@ -612,9 +643,14 @@ final class VISCALink: PTZLink {
         command([0x81, 0x01, 0x06, 0x01, UInt8(ps), UInt8(ts), p, t, 0xFF], .drive)
     }
 
+    /// Speeds in hundredths of a degree a second: each axis gets the step whose measured
+    /// speed is nearest (see VISCAUnits.step), so what tracking asks for is what it gets.
     func driveRaw(pan: Int, tilt: Int) {
-        func v(_ r: Int) -> Double { r == 0 ? 0 : (r < 0 ? -1 : 1) * min(1, (Double(abs(r)) / 10000).squareRoot() * 1.8) }
-        drive(pan: v(pan), tilt: v(tilt))
+        let p = units.step(Double(pan) / 100, tilt: false, atLeastSlowest: true)
+        let t = units.step(Double(tilt) / 100, tilt: true, atLeastSlowest: true)
+        let pd: UInt8 = pan == 0 ? 0x03 : (pan < 0 ? 0x01 : 0x02)
+        let td: UInt8 = tilt == 0 ? 0x03 : (tilt > 0 ? 0x01 : 0x02)
+        command([0x81, 0x01, 0x06, 0x01, UInt8(max(1, p.step)), UInt8(max(1, t.step)), pd, td, 0xFF], .drive)
     }
 
     func zoom(_ v: Double) {
@@ -662,6 +698,25 @@ final class VISCALink: PTZLink {
             let w = self.zoomWaiters; self.zoomWaiters = []
             for f in w { f(nil) }
         }
+    }
+
+    /// The lens's focus position (bigger is nearer on these cameras), or nil after a second.
+    func readFocus(_ done: @escaping (Int?) -> Void) {
+        focusWaiters.append(done)
+        guard focusWaiters.count == 1 else { return }
+        ask(.focus, [0x81, 0x09, 0x04, 0x48, 0xFF])
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.focusWaiters.isEmpty else { return }
+            let w = self.focusWaiters; self.focusWaiters = []
+            for f in w { f(nil) }
+        }
+    }
+
+    /// Manual focus at a position. Sets manual first, so the camera holds it.
+    func setFocus(_ position: Int) {
+        let v = max(0, min(0xFFFF, position))
+        send([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF])
+        send([0x81, 0x01, 0x04, 0x48, UInt8((v >> 12) & 0x0F), UInt8((v >> 8) & 0x0F), UInt8((v >> 4) & 0x0F), UInt8(v & 0x0F), 0xFF])
     }
 
     private func answerPosition(_ counts: PTZPosition?) {
@@ -748,6 +803,10 @@ final class VISCALink: PTZLink {
                 if let pt = posPanTilt, let z = posZoom, !posWaiters.isEmpty {
                     answerPosition(PTZPosition(pan: pt.0, tilt: pt.1, zoom: z))
                 }
+            case .focus:
+                let f = (Int(m[2] & 0x0F) << 12) | (Int(m[3] & 0x0F) << 8) | (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F)
+                let w = focusWaiters; focusWaiters = []
+                for g in w { g(f) }
             case .aeMode:
                 // 0 full auto, 3 manual, 0A shutter priority, 0B iris priority, 0D bright.
                 aeMode = low
@@ -1387,6 +1446,15 @@ public final class PTZController: ObservableObject {
     }
     public func autoFocus(_ on: Bool, camera: UUID? = nil) { with(camera) { $0.autoFocus(on) } }
     public func focusOnce(camera: UUID? = nil) { with(camera) { $0.focusOnce() } }
+    /// Focus position for focusing from the picture, on main (nil where the camera can't say).
+    public func readFocus(camera: UUID, _ done: @escaping (Int?) -> Void) {
+        with(camera) { $0.readFocus { f in DispatchQueue.main.async { done(f) } } }
+    }
+    public func setFocus(_ position: Int, camera: UUID) { with(camera) { $0.setFocus(position) } }
+    /// Whether the camera's own one-push autofocus can be relied on (Canon), or Churchfront
+    /// Video should focus from the picture (VISCA cameras: older PTZOptics ignore one-push
+    /// in manual focus, and their autofocus doesn't move the lens on a dim stage).
+    public func focusesFromPicture(_ id: UUID) -> Bool { cameras.first { $0.id == id }.map { $0.proto != .canonXC } ?? false }
     public func home(camera: UUID? = nil) { manual(camera); with(camera) { $0.home() } }
 
     /// Presets are numbered from 1 here, whatever the camera counts from.
