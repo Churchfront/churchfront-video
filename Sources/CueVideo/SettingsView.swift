@@ -537,6 +537,9 @@ struct FreeShowCard: View {
                             Toggle("Loop", isOn: Binding(get: { b.loop }, set: { v in store.update { $0.freeshow.bumpers[i].loop = v } }))
                                 .toggleStyle(.checkbox).font(.sans(12))
                                 .help("Play \(b.name) over and over until its button is pressed again (or another bumper is), instead of once")
+                            Toggle("Video sound only", isOn: Binding(get: { b.fadeSound }, set: { v in store.update { $0.freeshow.bumpers[i].fadeSound = v } }))
+                                .toggleStyle(.checkbox).font(.sans(12))
+                                .help("While \(b.name) plays, fade the other sound (mics, sound board) down so only the video is heard, and back up when it ends")
                             Button { store.update { $0.freeshow.bumpers.remove(at: i) } } label: { Image(systemName: "trash") }
                                 .buttonStyle(.borderless).foregroundStyle(T.danger).help("Remove \(b.name)")
                         }

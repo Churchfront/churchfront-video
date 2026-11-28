@@ -168,6 +168,14 @@ final class BumperPlayer: ObservableObject {
     /// Runs that another bumper took over from: they leave everything to it.
     private var replaced = Set<Int>()
     private var returnTo: (live: Int?, next: Int?) = (nil, nil)
+    /// Fades the other sound down while a "fade sound" bumper plays, and back after.
+    private lazy var sound: SoundToVideo = {
+        let s = SoundToVideo(atem: booth.atem)
+        s.log = { [weak self] in self?.log($0) }
+        return s
+    }()
+    /// How long the sound takes to fade: as long as the picture, and never under a second.
+    var soundSeconds: Double { max(1, fadeSeconds) }
     /// While a stream-only bumper runs: what was changed in FreeShow, to put back.
     private var changed: (locked: [String], style: (output: String, id: String)?) = ([], nil)
 
@@ -209,7 +217,7 @@ final class BumperPlayer: ObservableObject {
         run += 1
         let r = run
         current = b; phase = .starting; timeLeft = nil; problem = nil
-        log("pressed \(b.name)\(b.loop ? " (loops)" : "")")
+        log("pressed \(b.name)\(b.loop ? " (loops)" : "")\(b.fadeSound ? " (sound to the video)" : "")")
         queue { await self.perform(b, r, client, started: started) }
     }
 
@@ -269,6 +277,10 @@ final class BumperPlayer: ObservableObject {
                 try await Task.sleep(nanoseconds: 80_000_000)
                 booth.fade()
             }
+            // The sound follows the picture: down for the others while this video plays
+            // (if it's set to), or back up if a bumper that faded it handed over to one that doesn't.
+            if b.fadeSound { await sound.fadeIn(video: input, seconds: soundSeconds) }
+            else { await sound.fadeOut(seconds: soundSeconds) }
             try check()
             // Stream only: lock the stream on the bumper and free the projector. Only when the
             // stream output's id is right (FreeShow then says the bumper is on it): a lock
@@ -350,9 +362,15 @@ final class BumperPlayer: ObservableObject {
             atem.setPreview(live, me: me)
             try? await Task.sleep(nanoseconds: 80_000_000)
             booth.fade()
-            try? await Task.sleep(nanoseconds: UInt64((fadeSeconds + 0.3) * 1_000_000_000))
+            // The sound comes back up with the picture.
+            let started = Date()
+            await sound.fadeOut(seconds: soundSeconds)
+            let rest = fadeSeconds + 0.3 - Date().timeIntervalSince(started)
+            if rest > 0 { try? await Task.sleep(nanoseconds: UInt64(rest * 1_000_000_000)) }
             if let next = returnTo.next, next != input, atem.state.preview[me] != next { atem.setPreview(next, me: me) }
         }
+        // Someone moved on from the bumper already: still bring the sound back.
+        await sound.fadeOut(seconds: soundSeconds)
         // Clear only the stream: the projector is locked again first, so its background stays.
         await takeStreamBack(client)
         if clear && videoOut { try? await client.clearBackground() }

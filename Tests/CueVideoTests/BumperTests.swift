@@ -476,3 +476,109 @@ final class BumperTests: XCTestCase {
         XCTAssertEqual(a.freeshow.input, 3)
     }
 }
+
+/// Bumpers set to "video sound only" fade the other sound down while they play.
+final class BumperSoundTests: XCTestCase {
+    var booth: Booth { Booth.shared }
+    let mic = 1001, rca = 1201, video = 3
+    let countdown = Bumper(name: "Service countdown", path: "C:\\Videos\\countdown.mp4", fadeSound: true)
+    let splash = Bumper(name: "Splash", path: "C:\\Videos\\splash.mp4")
+
+    override func setUp() {
+        FakeFreeShow.reset()
+        var c = CueConfig()
+        c.sources = [VolunteerSource(input: 1, label: "Wide shot"), VolunteerSource(input: 2, label: "Follow Cam"),
+                     VolunteerSource(input: 3, label: "Projection")]
+        var s = Booth.offlineState(c)
+        s.audio = [mic: ATEMAudioInput(type: 2, port: 32, mix: 1, level: ATEMAudioLevel.level(-2)),
+                   rca: ATEMAudioInput(type: 2, port: 128, mix: 1, level: ATEMAudioLevel.level(1)),
+                   video: ATEMAudioInput(type: 0, port: 1, mix: 1, level: ATEMAudioLevel.level(0)),
+                   2001: ATEMAudioInput(type: 1, port: 256, mix: 2, level: ATEMAudioLevel.level(0))]
+        booth.atem.startOffline(s)
+        wait(3) { self.booth.atem.state.program[0] == 1 && self.booth.atem.state.audio[self.mic] != nil }
+    }
+
+    func player() -> BumperPlayer {
+        BumperPlayer(booth: booth, session: FakeFreeShow.session, password: { nil }) {
+            FreeShowSetup(host: "10.0.0.60", input: 3, bumpers: [self.countdown, self.splash])
+        }
+    }
+
+    func level(_ i: Int) -> Double? { ATEMAudioLevel.dB(booth.atem.state.audio[i]!.level) }
+
+    private func wait(_ seconds: Double, until: () -> Bool) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end, !until() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    func testOnlyTheVideoIsHeardWhileItPlaysThenTheRestComesBack() {
+        FakeFreeShow.length = 30
+        let p = player()
+        var started: String?? = .none
+        p.play(countdown) { started = .some($0) }
+        wait(6) { started != nil && self.level(self.mic) == nil }
+        XCTAssertEqual(started, .some(nil))
+        XCTAssertNil(level(mic), "the mic faded to silent")
+        XCTAssertNil(level(rca))
+        XCTAssertEqual(level(video)!, 0, accuracy: 0.01, "the video's sound is untouched")
+        XCTAssertEqual(booth.atem.state.audio[2001]?.level, ATEMAudioLevel.level(0), "audio-follows-video sources are left alone")
+        p.stop()
+        wait(6) { p.phase == .idle }
+        XCTAssertEqual(level(mic)!, -2, accuracy: 0.01, "back where it was")
+        XCTAssertEqual(level(rca)!, 1, accuracy: 0.01)
+        XCTAssertEqual(booth.atem.state.program[0], 1)
+    }
+
+    func testAFaderMovedByHandDuringTheBumperStaysPut() {
+        FakeFreeShow.length = 30
+        let p = player()
+        var started: String?? = .none
+        p.play(countdown) { started = .some($0) }
+        wait(6) { started != nil && self.level(self.rca) == nil }
+        booth.atem.setAudioLevel(rca, ATEMAudioLevel.level(-10))   // someone brings the RCA up
+        wait(2) { self.level(self.rca) != nil }
+        p.stop()
+        wait(6) { p.phase == .idle }
+        XCTAssertEqual(level(mic)!, -2, accuracy: 0.01)
+        XCTAssertEqual(level(rca)!, -10, accuracy: 0.01, "left where it was put")
+    }
+
+    func testBumpersWithoutTheSettingLeaveTheSoundAlone() {
+        FakeFreeShow.length = 30
+        let p = player()
+        let before = booth.atem.sentLog.last?.id
+        var started: String?? = .none
+        p.play(splash) { started = .some($0) }
+        wait(4) { started != nil }
+        XCTAssertEqual(started, .some(nil))
+        XCTAssertEqual(level(mic)!, -2, accuracy: 0.01)
+        let since = booth.atem.sentLog.drop { $0.id != before }.dropFirst()
+        XCTAssertFalse(since.isEmpty, "the switcher was sent the fade")
+        XCTAssertFalse(since.contains { $0.command == "CAMI" }, "but no sound changes")
+        p.stop()
+        wait(4) { p.phase == .idle }
+    }
+
+    func testSwitchingToABumperWithoutItBringsTheSoundBack() {
+        FakeFreeShow.length = 30
+        let p = player()
+        var first: String?? = .none, second: String?? = .none
+        p.play(countdown) { first = .some($0) }
+        wait(6) { first != nil && self.level(self.mic) == nil }
+        p.play(splash) { second = .some($0) }
+        wait(6) { second != nil && self.level(self.mic) != nil }
+        XCTAssertEqual(second, .some(nil))
+        XCTAssertEqual(level(mic)!, -2, accuracy: 0.01)
+        p.stop()
+        wait(4) { p.phase == .idle }
+    }
+
+    func testTheSettingIsWrittenOnlyWhenOn() throws {
+        let on = String(data: try JSONEncoder().encode(countdown), encoding: .utf8)!
+        let off = String(data: try JSONEncoder().encode(splash), encoding: .utf8)!
+        XCTAssertTrue(on.contains("\"fadeSound\":true"))
+        XCTAssertFalse(off.contains("fadeSound"))
+        let back = try JSONDecoder().decode(Bumper.self, from: Data(on.utf8))
+        XCTAssertTrue(back.fadeSound)
+    }
+}

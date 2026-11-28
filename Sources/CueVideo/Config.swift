@@ -136,17 +136,23 @@ struct Bumper: Codable, Hashable, Identifiable {
     var path: String
     /// Plays over and over until stopped (or another bumper takes over), instead of once.
     var loop = false
+    /// While it plays, the other sound sources fade down so only the video is heard, and
+    /// fade back up when it ends.
+    var fadeSound = false
     /// Name and file together, so the setup file needs no ids.
     var id: String { name + "\u{1}" + path }
 
-    init(name: String, path: String, loop: Bool = false) { self.name = name; self.path = path; self.loop = loop }
+    init(name: String, path: String, loop: Bool = false, fadeSound: Bool = false) {
+        self.name = name; self.path = path; self.loop = loop; self.fadeSound = fadeSound
+    }
 
-    private enum Keys: String, CodingKey { case name, path, loop }
+    private enum Keys: String, CodingKey { case name, path, loop, fadeSound }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Bumper"
         path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
         loop = try c.decodeIfPresent(Bool.self, forKey: .loop) ?? false
+        fadeSound = try c.decodeIfPresent(Bool.self, forKey: .fadeSound) ?? false
     }
 
     func encode(to encoder: Encoder) throws {
@@ -154,6 +160,7 @@ struct Bumper: Codable, Hashable, Identifiable {
         try c.encode(name, forKey: .name)
         try c.encode(path, forKey: .path)
         if loop { try c.encode(true, forKey: .loop) }
+        if fadeSound { try c.encode(true, forKey: .fadeSound) }
     }
 }
 
