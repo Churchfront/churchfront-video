@@ -319,6 +319,15 @@ final class VISCALink: PTZLink {
         let params: NWParameters
         if camera.proto == .sonyUDP {
             params = .udp
+            // Many budget VISCA over IP cameras (AIDA, and other OEM cameras) send their replies
+            // to the VISCA port on this Mac rather than back to the port the command came from.
+            // Sending from that port too means the replies arrive either way. Several cameras
+            // can share it: each connection is tied to its own camera's address. Skipped for a
+            // camera on this Mac (the simulator), which is already listening on that port.
+            if !Self.isLoopback(camera.host) {
+                params.requiredLocalEndpoint = .hostPort(host: .ipv4(.any), port: port)
+                params.allowLocalEndpointReuse = true
+            }
         } else {
             // Keepalive notices a camera that lost power or was unplugged, which never closes the stream.
             let tcp = NWProtocolTCP.Options()
@@ -352,8 +361,24 @@ final class VISCALink: PTZLink {
             seq = 0
             // Reset the camera's sequence number, then ask for power so we know it answers.
             c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
-            send([0x81, 0x09, 0x04, 0x00, 0xFF], inquiry: true)
+            probe(c)
         }
+    }
+
+    /// Asks for power until the camera answers. UDP never reports a camera as gone, so without
+    /// this one lost first question would leave the camera "Not answering" until a restart.
+    private func probe(_ c: NWConnection) {
+        guard c === conn, !online else { return }
+        send([0x81, 0x09, 0x04, 0x00, 0xFF], inquiry: true)
+        queue.asyncAfter(deadline: .now() + 3) { [weak self, weak c] in
+            guard let self, let c else { return }
+            self.probe(c)
+        }
+    }
+
+    static func isLoopback(_ host: String) -> Bool {
+        let h = host.lowercased()
+        return h == "localhost" || h == "::1" || h.hasPrefix("127.")
     }
 
     func stop() { conn?.cancel(); conn = nil; online = false }
