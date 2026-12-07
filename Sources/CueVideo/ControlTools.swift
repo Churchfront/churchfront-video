@@ -39,9 +39,9 @@ enum ControlTools {
 
     static let definitions: [[String: Any]] = [
         // Status and setup
-        tool("get_status", "Everything Churchfront Video knows right now: switcher connection, what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
+        tool("get_status", "Everything Churchfront Video knows right now: switcher connection (switcher.state_is_current is false, with stale and a note, while it isn't connected: the rest is then the last state seen, not live), what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
         tool("get_config", "The setup as saved in Churchfront Video's config file (JSON): switcher address, volunteer M/E, source row, key buttons, cameras and their saved shots."),
-        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
+        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources take input (switcher input number), label and optional ndi. Keys (volunteer key buttons) take label plus either dsk (a downstream key, from 1: {\"label\": \"Lyrics\", \"dsk\": 2}) or keyer and me (an upstream key, both from 1: {\"label\": \"Lower thirds\", \"me\": 1, \"keyer\": 1}), and optional ndi. Unknown fields are refused and nothing is saved. Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
              ["config": ["type": "object", "description": "Fields to replace, in the config file's format."]], required: ["config"]),
         tool("show_window", "Show a view of Churchfront Video's window on screen: operator (the booth screen, also called main), or a page of the Engineer view: scan (stage scan), routing, switcher (the full switcher), setup or status.", ["window": choice("Which view or page.", ["operator", "main", "scan", "routing", "switcher", "setup", "status"])], required: ["window"]),
 
@@ -148,18 +148,59 @@ enum ControlTools {
 
     private static func ok(_ what: String, _ extra: [String: Any] = [:]) -> [String: Any] { extra.merging(["ok": true, "done": what]) { a, _ in a } }
 
+    /// Tools that send a command to the switcher. While it isn't connected they fail with an
+    /// error instead of reporting a change that never happened.
+    static let switcherCommands: Set<String> = [
+        "set_next", "set_live", "switcher_set_program", "switcher_set_preview", "cut", "fade", "fade_to_black",
+        "set_key_button", "set_recording", "set_streaming", "route_screen", "run_route_button",
+        "set_transition_style", "set_mix_rate", "set_tbar", "set_next_transition", "set_upstream_key", "dsk",
+        "set_aux", "run_macro", "stop_macro",
+    ]
+
+    static func offlineMessage() -> String {
+        let why: String
+        switch atem.link {
+        case .offline(let w): why = "offline (\(w))"
+        case .connecting: why = "still connecting"
+        case .idle: why = "not set up (no switcher address)"
+        case .online: why = "online"
+        }
+        return "The switcher isn't connected: \(why). Nothing was sent. Churchfront Video reconnects on its own; check get_status and try again once connection is online."
+    }
+
     private static func run(_ name: String, _ a: [String: Any], _ done: @escaping Done) throws {
         let s = atem.state
+        if switcherCommands.contains(name), !atem.isOnline { throw fail(offlineMessage()) }
         switch name {
         case "get_status": done(status())
         case "get_config": done(["config": try configObject(), "file": store.url.path])
         case "update_config":
             guard let patch = a["config"] as? [String: Any] else { throw fail("Give config as an object.") }
             var obj = try configObject()
-            for (k, v) in patch where ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes"].contains(k) { obj[k] = v }
+            let fields = ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes"]
+            let unknownTop = patch.keys.filter { !fields.contains($0) }.sorted()
+            guard unknownTop.isEmpty else {
+                throw fail("Unknown field\(unknownTop.count == 1 ? "" : "s") \(unknownTop.joined(separator: ", ")). Nothing was saved. Fields: \(fields.joined(separator: ", ")).")
+            }
+            for (k, v) in patch { obj[k] = v }
             let data = try JSONSerialization.data(withJSONObject: obj)
             let c: CueConfig
             do { c = try JSONDecoder().decode(CueConfig.self, from: data) } catch { throw fail("That config doesn't fit the format: \(error)") }
+            // Anything the format doesn't know would be dropped without a word, and the rest
+            // saved, which can point a button at the wrong thing. Refuse instead.
+            let saved = (try JSONSerialization.jsonObject(with: JSONEncoder().encode(c)) as? [String: Any]) ?? [:]
+            let unknown = unknownFields(patch, saved)
+            guard unknown.isEmpty else {
+                throw fail("Unknown field\(unknown.count == 1 ? "" : "s"): \(unknown.joined(separator: ", ")). Nothing was saved. Check the field names in update_config's description.")
+            }
+            for (i, k) in c.keys.enumerated() {
+                switch (k.keyer, k.dsk) {
+                case (nil, nil): throw fail("Key button \(i + 1) (\(k.label)) needs dsk (a downstream key, from 1) or keyer (an upstream key, from 1, with me). Nothing was saved.")
+                case (.some, .some): throw fail("Key button \(i + 1) (\(k.label)) has both dsk and keyer; give one. Nothing was saved.")
+                default: break
+                }
+                if k.dsk != nil, k.me != nil { throw fail("Key button \(i + 1) (\(k.label)): me only goes with keyer (upstream keys); DSKs aren't on an M/E. Nothing was saved.") }
+            }
             store.update { $0 = c }
             done(ok("Config updated", ["config": try configObject()]))
         case "show_window":
@@ -583,6 +624,24 @@ enum ControlTools {
         ptz.hasControl(c) ? nil : "\(c.name) isn't under Churchfront Video's control right now (another controller has it), so the camera may have ignored this."
     }
 
+    /// Field paths in `given` that aren't in `saved` (the same config after a trip through the
+    /// format), such as keys[0].kind. A null in `given` counts as leaving the field out.
+    static func unknownFields(_ given: Any, _ saved: Any, _ path: String = "") -> [String] {
+        if let g = given as? [String: Any] {
+            guard let s = saved as? [String: Any] else { return [] }
+            return g.keys.sorted().flatMap { k -> [String] in
+                guard !(g[k] is NSNull) else { return [] }
+                let at = path.isEmpty ? k : "\(path).\(k)"
+                guard let sv = s[k] else { return [at] }
+                return unknownFields(g[k]!, sv, at)
+            }
+        }
+        if let g = given as? [Any], let s = saved as? [Any] {
+            return zip(g, s).enumerated().flatMap { i, pair in unknownFields(pair.0, pair.1, "\(path)[\(i)]") }
+        }
+        return []
+    }
+
     private static func configObject() throws -> [String: Any] {
         let data = try JSONEncoder().encode(store.config)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
@@ -711,8 +770,19 @@ enum ControlTools {
             }
             return d
         }
+        var freshness: [String: Any] = ["state_is_current": atem.isOnline]
+        if !atem.isOnline {
+            freshness["stale"] = true
+            if let t = atem.offlineSince {
+                let ago = Int(Date().timeIntervalSince(t))
+                freshness["offline_since"] = ISO8601DateFormatter().string(from: t)
+                freshness["note"] = "Not connected for \(ago) s. Live, Next, keys and the rest below are the last state seen before that and may be out of date. Commands fail until connection is online."
+            } else {
+                freshness["note"] = "Not connected yet this run. Live, Next, keys and the rest below are not from the switcher. Commands fail until connection is online."
+            }
+        }
         return [
-            "switcher": [
+            "switcher": freshness.merging([
                 "connection": link, "host": atem.host, "model": s.product, "protocol": s.version,
                 "volunteer_me": booth.me + 1, "mes": mes, "dsks": dsks,
                 "aux": s.aux.keys.sorted().map { ["aux": $0 + 1, "source": src(s.aux[$0])] },
@@ -721,7 +791,7 @@ enum ControlTools {
                 "recording": s.hasRecording ? s.recording as Any : NSNull(),
                 "streaming": s.hasStreaming ? s.streaming as Any : NSNull(),
                 "sources": s.busSources.map { ["input": $0.id, "short": $0.short, "long": $0.long] },
-            ] as [String: Any],
+            ] as [String: Any]) { a, _ in a },
             "volunteer": [
                 "sources": store.volunteerSources(s).map { ["input": $0.input, "label": store.label($0.input, s)] },
                 "key_buttons": store.config.keys.map { ["label": $0.label, "target": $0.target, "on_air": $0.isOn(s)] },
