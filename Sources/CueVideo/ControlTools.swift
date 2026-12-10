@@ -41,7 +41,7 @@ enum ControlTools {
         // Status and setup
         tool("get_status", "Everything Churchfront Video knows right now: switcher connection, what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
         tool("get_config", "The setup as saved in Churchfront Video's config file (JSON): switcher address, volunteer M/E, source row, key buttons, cameras and their saved shots."),
-        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
+        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). zowietek ({host, streams: [stream indexes the Stream button starts; leave out for all], recorder: usb1_0, sdcard_0 or nas1_0; leave out for whichever is in}; its login goes in Setup, never here). freeshow ({host, port (5506), input (switcher input FreeShow feeds), bumpers: [{name, path on the FreeShow computer, loop (true: plays over and over until stopped), fadeSound (true: the other switcher audio sources fade down while it plays, so only the video is heard, and back after)}], streamOnly (play bumpers only on the stream output), streamOutput (its name), streamStyle (its style id, put back after), lockOutputs (output ids kept off, such as default)}; an API password goes in Setup). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. Keys also take remove: \"green\", \"blue\" or \"black\", to take that background out of a key picture without alpha (FreeShow lower thirds on green). pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020). audio (the Operate page's faders, left to right: [{input, label}], input as the switcher's audio source: a video input number, XLR 1001, RCA 1201, media players 2001 and 2002; leave out for every input whose audio is on plus XLR and RCA); each one given replaces that whole field. Read get_config first and send back the edited field.",
              ["config": ["type": "object", "description": "Fields to replace, in the config file's format."]], required: ["config"]),
         tool("show_window", "Show a view of Churchfront Video's window on screen: operator (the booth screen, also called main), or a page of the Engineer view: scan (stage scan), routing, switcher (the full switcher), setup or status.", ["window": choice("Which view or page.", ["operator", "main", "scan", "routing", "switcher", "setup", "status"])], required: ["window"]),
 
@@ -53,8 +53,11 @@ enum ControlTools {
         tool("fade_to_black", "Fade everything to black, or back up if already black (Black).", ["me": me]),
         tool("set_key_button", "Turn one of the volunteer key buttons (such as Lower thirds) on or off. Leave out on to toggle.",
              ["button": str("The button's label, such as Lower thirds."), "on": bool("true to put it on air, false to take it off.")], required: ["button"]),
-        tool("set_recording", "Start or stop the switcher's recording.", ["on": bool("true to record.")], required: ["on"]),
-        tool("set_streaming", "Start or stop the switcher's stream.", ["on": bool("true to stream.")], required: ["on"]),
+        tool("set_recording", "Start or stop recording: on the Zowietek encoder when one is set up in Setup (to the storage chosen there), otherwise on the switcher. Confirm with the person before stopping a recording.", ["on": bool("true to record.")], required: ["on"]),
+        tool("play_bumper", "Play a FreeShow bumper video (Setup > Key buttons > FreeShow bumpers): FreeShow plays it, the switcher fades to FreeShow's input once it runs, and fades back to what was Live when it ends (a bumper set to loop plays until stop_bumper). If another bumper is playing, this one takes over on the stream with no fade. With streamOnly, once it runs the stream output is locked on it and the projector is free for slides. It goes on air, so confirm with the person first.",
+             ["bumper": str("The bumper's name, as on its button.")], required: ["bumper"]),
+        tool("stop_bumper", "End the bumper playing now: fade back to what was Live before it and clear the video in FreeShow."),
+        tool("set_streaming", "Start or stop the livestream: the Zowietek encoder's chosen stream destinations when one is set up in Setup, otherwise the switcher's stream. It goes out to everyone watching online, so confirm with the person first.", ["on": bool("true to stream.")], required: ["on"]),
 
         // Cameras
         tool("camera_move", "Pan and tilt a camera for a short time, like holding the joystick, then stop. Speeds run -1 to 1 (right and up are positive); small values are slow and smooth.",
@@ -156,7 +159,7 @@ enum ControlTools {
         case "update_config":
             guard let patch = a["config"] as? [String: Any] else { throw fail("Give config as an object.") }
             var obj = try configObject()
-            for (k, v) in patch where ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes"].contains(k) { obj[k] = v }
+            for (k, v) in patch where ["atemHost", "me", "sources", "keys", "cameras", "trackSpeed", "ptzSpeed", "framing", "trackTuning", "trackTilt", "trackZoom", "mixNames", "pictures", "screens", "routes", "zowietek", "freeshow", "audio"].contains(k) { obj[k] = v }
             let data = try JSONSerialization.data(withJSONObject: obj)
             let c: CueConfig
             do { c = try JSONDecoder().decode(CueConfig.self, from: data) } catch { throw fail("That config doesn't fit the format: \(error)") }
@@ -188,6 +191,24 @@ enum ControlTools {
             let want = a["on"] as? Bool ?? !k.isOn(s)
             if want != k.isOn(s) { k.toggle(atem) }
             done(ok("\(k.label) \(want ? "on" : "off") air"))
+        case "set_recording" where ZowietekLink.shared.active && !atem.simulated:
+            guard let on = a["on"] as? Bool else { throw fail("Give on as true (record) or false (stop). Nothing was changed.") }
+            ZowietekLink.shared.setRecording(on) { why in done(why.map { ["error": $0] } ?? ok("Zowietek recording \(on ? "started" : "stopped")")) }
+        case "play_bumper":
+            let name = (a["bumper"] as? String ?? "").lowercased()
+            let fs = store.config.freeshow
+            guard !fs.host.isEmpty else { throw fail("FreeShow isn't set up. Add its address in Setup > Key buttons.") }
+            guard let b = fs.bumpers.first(where: { $0.name.lowercased() == name }) else {
+                throw fail("No bumper called that. Bumpers: \(fs.bumpers.map(\.name).joined(separator: ", ")).")
+            }
+            BumperPlayer.shared.play(b) { why in done(why.map { ["error": $0] } ?? ok(b.loop ? "\(b.name) is on air, looping until stopped" : "\(b.name) is playing and on air; it fades back by itself at the end")) }
+        case "stop_bumper":
+            let p = BumperPlayer.shared
+            guard p.phase == .starting || p.phase == .playing else { throw fail("No bumper is playing.") }
+            p.stop(); done(ok("Ending \(p.current?.name ?? "the bumper") and fading back"))
+        case "set_streaming" where ZowietekLink.shared.active && !atem.simulated:
+            guard let on = a["on"] as? Bool else { throw fail("Give on as true (stream) or false (stop). Nothing was changed.") }
+            ZowietekLink.shared.setStreaming(on) { why in done(why.map { ["error": $0] } ?? ok("Zowietek streaming \(on ? "started" : "stopped")")) }
         case "set_recording":
             guard s.hasRecording else { throw fail("This switcher doesn't record.") }
             // Never guess: a call without a clear true or false must not stop the recording.
@@ -659,10 +680,43 @@ enum ControlTools {
         return ["mixes": mixes, "outputs": outs, "buttons": buttons]
     }
 
+    /// FreeShow's bumpers, when FreeShow is set up.
+    static func bumperStatus() -> Any {
+        let fs = store.config.freeshow, p = BumperPlayer.shared
+        guard !fs.host.isEmpty else { return NSNull() }
+        var d: [String: Any] = ["freeshow": "\(fs.host):\(fs.port)", "plays_on_input": fs.input,
+                                "bumpers": fs.bumpers.map(\.name), "phase": "\(p.phase)"]
+        if let c = p.current { d["playing"] = c.name }
+        if let t = p.timeLeft { d["seconds_left"] = t }
+        if let why = p.problem { d["problem"] = why }
+        return d
+    }
+
+    /// The Zowietek encoder, when one is set up: what Stream and Record run then.
+    static func zowietekStatus() -> Any {
+        let z = ZowietekLink.shared
+        guard z.active else { return NSNull() }
+        var d: [String: Any] = ["host": z.setup.host, "answering": z.state != nil, "problem": z.problem as Any? ?? NSNull(),
+                                "login_saved": SavedLogin.zowietek.isSaved,
+                                "note": "set_streaming and set_recording run this box, not the switcher."]
+        if let st = z.state {
+            let chosen = Set(z.chosenStreams(st).map(\.index))
+            d["streams"] = st.streams.map { ["index": $0.index, "name": $0.name, "on": $0.on, "online": $0.online,
+                                             "failed": $0.failed, "started_by_stream_button": chosen.contains($0.index)] as [String: Any] }
+            d["recorders"] = st.recorders.map { ["index": $0.index, "name": $0.name, "recording": $0.recording,
+                                                 "storage_in": $0.mounted, "free_mb": $0.freeMB as Any? ?? NSNull()] as [String: Any] }
+            d["streaming"] = z.streaming
+            d["recording"] = z.recording
+            d["records_to"] = z.recorder(st)?.index as Any? ?? NSNull()
+        }
+        return d
+    }
+
     static func status() -> [String: Any] {
         let s = atem.state
         func src(_ i: Int?) -> Any { i.map { ["input": $0, "name": store.label($0, s)] as [String: Any] } ?? NSNull() }
         let link: String = {
+            if atem.simulated { return "offline mode: a pretend switcher, nothing reaches the real one" }
             switch atem.link {
             case .online: return "online"
             case .connecting: return "connecting"
@@ -722,6 +776,8 @@ enum ControlTools {
                 "streaming": s.hasStreaming ? s.streaming as Any : NSNull(),
                 "sources": s.busSources.map { ["input": $0.id, "short": $0.short, "long": $0.long] },
             ] as [String: Any],
+            "zowietek": zowietekStatus(),
+            "bumpers": bumperStatus(),
             "volunteer": [
                 "sources": store.volunteerSources(s).map { ["input": $0.input, "label": store.label($0.input, s)] },
                 "key_buttons": store.config.keys.map { ["label": $0.label, "target": $0.target, "on_air": $0.isOn(s)] },

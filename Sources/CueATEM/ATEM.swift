@@ -11,6 +11,10 @@ public struct ATEMInput: Identifiable, Hashable {
     public var long: String
     public var short: String
 
+    public init(id: Int, long: String, short: String) {
+        self.id = id; self.long = long; self.short = short
+    }
+
     /// Sources a program or preview bus can take: black, cameras and other
     /// inputs, bars, colors, media players and SuperSource.
     public var isBusSource: Bool {
@@ -22,6 +26,80 @@ public struct ATEMInput: Identifiable, Hashable {
     public var isExternal: Bool { (1...999).contains(id) }
     /// Inputs first in number order, then black, bars, colors, media players.
     var sortKey: (Int, Int) { isExternal ? (0, id) : (1, id) }
+}
+
+/// One input of the classic (non Fairlight) audio mixer.
+public struct ATEMAudioInput: Equatable {
+    /// 0 video input, 1 media player, 2 external audio (XLR, RCA).
+    public var type: Int
+    /// 1 SDI, 2 HDMI, 32 XLR, 64 AES/EBU, 128 RCA, 256 internal.
+    public var port: Int
+    /// 0 off, 1 on, 2 audio follows video.
+    public var mix: Int
+    /// The fader as the switcher keeps it: 32768 is 0 dB, 65381 is +6 dB, 0 is silent.
+    public var level: Int
+    public var balance: Int
+    public init(type: Int = 0, port: Int = 0, mix: Int = 0, level: Int = 32768, balance: Int = 0) {
+        self.type = type; self.port = port; self.mix = mix; self.level = level; self.balance = balance
+    }
+}
+
+/// Audio levels in decibels and the switcher's own numbers, which run 0 (silent) to 65381 (+6 dB).
+public enum ATEMAudioLevel {
+    public static let maxDB = 6.0
+    public static let minDB = -60.0
+    /// Nil for silent.
+    public static func dB(_ level: Int) -> Double? {
+        let d = 20 * log10(Double(level) / 32768)
+        return level <= 0 || d < minDB ? nil : d
+    }
+    /// Nil gives silent.
+    public static func level(_ dB: Double?) -> Int {
+        guard let dB, dB >= minDB else { return 0 }
+        return min(65381, Int((32768 * pow(10, min(maxDB, dB) / 20)).rounded()))
+    }
+}
+
+/// Sound levels the switcher reports many times a second, in dBFS (-infinity for silence).
+public struct ATEMMeter: Equatable {
+    public var left = -Double.infinity, right = -Double.infinity
+    public var peakLeft = -Double.infinity, peakRight = -Double.infinity
+    public init() {}
+    public init(left: Double, right: Double, peakLeft: Double, peakRight: Double) {
+        self.left = left; self.right = right; self.peakLeft = peakLeft; self.peakRight = peakRight
+    }
+}
+
+public struct ATEMAudioMeters: Equatable {
+    public var master = ATEMMeter()
+    public var inputs: [Int: ATEMMeter] = [:]
+    public init() {}
+
+    /// An AMLv report: count, master and monitor levels, the source numbers (padded to a
+    /// multiple of 4 bytes), then four levels for each source. Levels are 2^23 at full scale.
+    public static func parse(_ d: [UInt8]) -> ATEMAudioMeters? {
+        func u16(_ i: Int) -> Int { Int(d[i]) << 8 | Int(d[i + 1]) }
+        func level(_ i: Int) -> Double {
+            let v = Int(d[i]) << 24 | Int(d[i + 1]) << 16 | Int(d[i + 2]) << 8 | Int(d[i + 3])
+            return v == 0 ? -.infinity : 20 * log10(Double(v) / 8_388_608)
+        }
+        func meter(_ i: Int) -> ATEMMeter { ATEMMeter(left: level(i), right: level(i + 4), peakLeft: level(i + 8), peakRight: level(i + 12)) }
+        guard d.count >= 36 else { return nil }
+        let n = u16(0)
+        let ids = 36, levels = ids + (2 * n + 3) / 4 * 4
+        guard d.count >= levels + 16 * n else { return nil }
+        var m = ATEMAudioMeters()
+        m.master = meter(4)
+        for k in 0..<n { m.inputs[u16(ids + 2 * k)] = meter(levels + 16 * k) }
+        return m
+    }
+}
+
+/// The switcher's sound levels, at most 15 times a second.
+public final class ATEMLevelFeed: ObservableObject {
+    @Published public private(set) var meters = ATEMAudioMeters()
+    public init() {}
+    public func update(_ m: ATEMAudioMeters) { if meters != m { meters = m } }
 }
 
 public struct ATEMState: Equatable {
@@ -61,6 +139,10 @@ public struct ATEMState: Equatable {
     public var hasRecording = false
     /// Tally by source: bit 0 program, bit 1 preview (keys and DSKs included).
     public var tally: [Int: UInt8] = [:]
+    /// The classic audio mixer's inputs by audio source number (video inputs by number,
+    /// XLR 1001, RCA 1201, media players 2001 and 2002), and the master level.
+    public var audio: [Int: ATEMAudioInput] = [:]
+    public var audioMaster: Int?
 
     public init() {}
 
@@ -111,6 +193,9 @@ public struct ATEMLogEntry: Identifiable {
         case "DDsA": return "DSK \(Int(data.first ?? 0) + 1) auto"
         case "FtbA": return "Fade to black, \(me)"
         case "CAuS": return "Aux \(Int(data.count > 1 ? data[1] : 0) + 1): \(state.inputs[u16(2)]?.long ?? "input \(u16(2))")"
+        case "CAMI": return "Audio \(u16(2)): " + (data.first == 1 ? ["off", "on", "follow video"][min(2, Int(data.count > 4 ? data[4] : 0))] : "level \(ATEMAudioLevel.dB(u16(6)).map { String(format: "%.1f dB", $0) } ?? "silent")")
+        case "SALN": return "Audio levels \(data.first == 1 ? "on" : "off")"
+        case "CAMM": return "Audio master: \(ATEMAudioLevel.dB(u16(2)).map { String(format: "%.1f dB", $0) } ?? "silent")"
         case "MAct": return u16(0) == 0xFFFF ? "Stop macro" : "Run macro \(u16(0) + 1)"
         case "StrR": return "Streaming \(data.first == 1 ? "start" : "stop")"
         case "RcTM": return "Recording \(data.first == 1 ? "start" : "stop")"
@@ -129,6 +214,13 @@ public final class ATEMClient: ObservableObject {
     /// The last commands this app sent (or tried to send while offline), newest last,
     /// for the Status window.
     @Published public private(set) var sentLog: [ATEMLogEntry] = []
+    /// Offline mode: no switcher, so a pretend one inside the app takes the commands and
+    /// answers as a switcher would. Nothing goes out on the network.
+    @Published public private(set) var simulated = false
+    /// Sound levels, in their own object because they change many times a second: only
+    /// the meters watch it, so the rest of the page isn't redrawn with every level.
+    public let levels = ATEMLevelFeed()
+    private var metersSent = 0.0
 
     private let queue = DispatchQueue(label: "cuevideo.atem")
     private var conn: NWConnection?
@@ -159,6 +251,7 @@ public final class ATEMClient: ObservableObject {
     public func connect(_ host: String, port: UInt16 = 9910) {
         let h = host.trimmingCharacters(in: .whitespaces)
         self.host = h
+        simulated = false
         link = h.isEmpty ? .idle : .connecting
         queue.async {
             self.target = h
@@ -185,6 +278,74 @@ public final class ATEMClient: ObservableObject {
             self.conn?.cancel(); self.conn = nil
             self.connected = false; self.ready = false
         }
+    }
+
+    /// Offline mode: stops talking to the switcher and runs a pretend one that starts as
+    /// `state` (its inputs, keys, DSKs and aux). `host` stays as it was, so the address in
+    /// the setup isn't lost, and `connect` ends offline mode.
+    public func startOffline(_ state: ATEMState) {
+        link = .idle
+        simulated = true
+        queue.async {
+            self.target = ""
+            self.timer?.cancel(); self.timer = nil
+            self.conn?.cancel(); self.conn = nil
+            self.connected = false; self.ready = false
+            self.inFlight.removeAll()
+            self.s = state
+            Self.retally(&self.s)
+            self.publish()
+        }
+    }
+
+    /// What a switcher would do with a command, for offline mode. Transitions finish at once.
+    static func simulate(_ name: String, _ d: [UInt8], _ s: inout ATEMState) {
+        func u16(_ i: Int) -> Int { i + 1 < d.count ? Int(d[i]) << 8 | Int(d[i + 1]) : 0 }
+        let me = Int(d.first ?? 0)
+        func take() {
+            if (s.nextSelection[me] ?? 1) & 1 != 0, let p = s.preview[me], let q = s.program[me] {
+                s.program[me] = p; s.preview[me] = q
+            }
+            let keys = s.nextSelection[me] ?? 1
+            for k in (s.keyOnAir[me] ?? [:]).keys where keys & (2 << k) != 0 { s.keyOnAir[me]?[k]?.toggle() }
+            for (k, tied) in s.dskTie where tied { s.dskOnAir[k]?.toggle() }
+            s.inTransition[me] = false; s.position[me] = 0
+        }
+        switch name {
+        case "CPgI": s.program[me] = u16(2)
+        case "CPvI": s.preview[me] = u16(2)
+        case "DCut", "DAut": take()
+        case "CTPs": if u16(2) >= 10000 { take() }
+        case "CTTp":
+            let m = d.count > 1 ? Int(d[1]) : 0
+            if d.first == 1, d.count > 2 { s.style[m] = Int(d[2]) }
+            if d.first == 2, d.count > 3 { s.nextSelection[m] = Int(d[3]) }
+        case "CTMx": if d.count > 1 { s.mixRate[me] = Int(d[1]) }
+        case "CAMI" where d.count >= 8:
+            var a = s.audio[u16(2)] ?? ATEMAudioInput()
+            if d[0] & 1 != 0 { a.mix = Int(d[4]) }
+            if d[0] & 2 != 0 { a.level = u16(6) }
+            s.audio[u16(2)] = a
+        case "CAMM" where d.count >= 4: if d[0] & 1 != 0 { s.audioMaster = u16(2) }
+        case "CKOn": if d.count > 2 { s.keyOnAir[me, default: [:]][Int(d[1])] = d[2] != 0 }
+        case "CDsL": if d.count > 1 { s.dskOnAir[me] = d[1] != 0 }
+        case "CDsT": if d.count > 1 { s.dskTie[me] = d[1] != 0 }
+        case "DDsA": s.dskOnAir[me]?.toggle()
+        case "FtbA": s.ftbBlack[me] = !(s.ftbBlack[me] ?? false)
+        case "CAuS": if d.count > 1 { s.aux[Int(d[1])] = u16(2) }
+        case "StrR": s.streamStatus = d.first == 1 ? 4 : 1
+        case "RcTM": s.recordStatus = d.first == 1 ? 1 : 0
+        default: break
+        }
+        retally(&s)
+    }
+
+    /// Tally from the buses: bit 0 on program, bit 1 on preview.
+    static func retally(_ s: inout ATEMState) {
+        var t: [Int: UInt8] = [:]
+        for (_, i) in s.program { t[i, default: 0] |= 1 }
+        for (_, i) in s.preview { t[i, default: 0] |= 2 }
+        s.tally = t
     }
 
     private func now() -> Double { ProcessInfo.processInfo.systemUptime }
@@ -312,6 +473,14 @@ public final class ATEMClient: ObservableObject {
         case "InCm":
             ready = true
             setLink(.online)
+            // Ask for sound levels; they come only to connections that ask.
+            send("SALN", [1, 0, 0, 0])
+        case "AMLv":
+            let t = now()
+            if t - metersSent >= 1.0 / 15, let m = ATEMAudioMeters.parse(d) {
+                metersSent = t
+                DispatchQueue.main.async { self.levels.update(m) }
+            }
         case "_ver" where d.count >= 4: s.version = "\(u16(d, 0)).\(u16(d, 2))"
         case "_pin": s.product = str(d, 0..<44)
         case "InPr" where d.count >= 26:
@@ -361,6 +530,11 @@ public final class ATEMClient: ObservableObject {
                 s.macros[i] = nil
             }
         case "MRPr" where d.count >= 4: s.macroRunning = d[0] & 1 != 0 ? u16(d, 2) : nil
+        case "AMIP" where d.count >= 14:
+            let b = u16(d, 12)
+            s.audio[u16(d, 0)] = ATEMAudioInput(type: Int(d[2]), port: u16(d, 6), mix: Int(d[8]), level: u16(d, 10),
+                                                balance: b >= 0x8000 ? b - 0x10000 : b)
+        case "AMMO" where d.count >= 2: s.audioMaster = u16(d, 0)
         case "StRS" where d.count >= 2: s.streamStatus = u16(d, 0); s.hasStreaming = true
         case "RTMS" where d.count >= 2: s.recordStatus = u16(d, 0); s.hasRecording = true
         case "TlSr" where d.count >= 2:
@@ -401,6 +575,9 @@ public final class ATEMClient: ObservableObject {
             DispatchQueue.main.async {
                 self.sentLog.append(entry)
                 if self.sentLog.count > 60 { self.sentLog.removeFirst(self.sentLog.count - 60) }
+                if self.simulated {
+                    self.queue.async { Self.simulate(name, data, &self.s); self.publish() }
+                }
             }
             guard ok else { return }
             let commands = self.command(name, data)
@@ -437,6 +614,11 @@ public final class ATEMClient: ObservableObject {
     public func setAux(_ aux: Int, _ source: Int) { send("CAuS", [1, b(aux)] + hl(source)) }
     public func runMacro(_ index: Int) { send("MAct", hl(index) + [0, 0]) }
     public func stopMacro() { send("MAct", [0xFF, 0xFF, 1, 0]) }
+    /// Audio on (1), off (0) or following video (2) for one audio source.
+    public func setAudioMix(_ input: Int, _ mix: Int) { send("CAMI", [1, 0] + hl(input) + [b(mix), 0, 0, 0, 0, 0, 0, 0]) }
+    /// An input's fader, in the switcher's numbers (see ATEMAudioLevel).
+    public func setAudioLevel(_ input: Int, _ level: Int) { send("CAMI", [2, 0] + hl(input) + [0, 0] + hl(level) + [0, 0, 0, 0]) }
+    public func setAudioMaster(_ level: Int) { send("CAMM", [1, 0] + hl(level) + [0, 0, 0, 0]) }
     public func setStreaming(_ on: Bool) { send("StrR", [on ? 1 : 0, 0, 0, 0]) }
     public func setRecording(_ on: Bool) { send("RcTM", [on ? 1 : 0, 0, 0, 0]) }
 }

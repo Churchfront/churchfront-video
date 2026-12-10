@@ -16,6 +16,8 @@ struct VolunteerView: View {
             VStack(spacing: T.s3) {
                 HStack(spacing: T.s3) {
                     BusMonitor(title: "Next", input: atem.state.preview[booth.me], color: T.preview)
+                    // Sound, between the pictures: a fader per source and the master gain.
+                    AudioMixer()
                     BusMonitor(title: "Live", input: atem.state.program[booth.me], color: T.program)
                 }
                 .frame(maxHeight: .infinity)
@@ -42,11 +44,16 @@ struct VolunteerView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                FramePanel().fixedSize()
-                TakePanel().frame(width: 250).frame(maxWidth: .infinity, alignment: .leading)
+                VStack(alignment: .leading, spacing: T.s2) {
+                    SectionTitle(title: "Move camera", hint: "the camera on Next")
+                    FramePanel()
+                }
+                .fixedSize()
+                TakePanel().frame(width: TakePanel.width).frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(T.s4)
-            .frame(height: 290)
+            // Tall enough for the shot deck's four rows of tiles.
+            .frame(height: 380)
             .background(T.surface)
         }
         // The camera controls always drive whatever camera is on Next, so the Live
@@ -80,6 +87,7 @@ struct BusMonitor: View {
     @EnvironmentObject var ptz: PTZController
     @EnvironmentObject var store: ConfigStore
     @ObservedObject var tracker = AutoTracker.shared
+    @ObservedObject var pretend = PretendCameras.shared
 
     /// Held over Live for a moment after a fade ends, if the switcher reports the fade
     /// finished before it reports the new Live source, so the old shot can't flash back.
@@ -101,9 +109,12 @@ struct BusMonitor: View {
         return Incoming(input: s.preview[me], amount: min(1, max(0, s.position[me] ?? 0)), dip: s.style[me] == 1)
     }
 
-    /// A source's picture: the camera's own preview, its NDI picture, or its name.
+    /// A source's picture: the camera's own preview, its NDI picture, or its name. In offline
+    /// mode, a camera input with no real video shows a pretend camera.
     @ViewBuilder func picture(_ input: Int?, pick: Bool) -> some View {
-        if let camera = camera(on: input) {
+        if pretend.shows(input), let i = input {
+            PretendCameraView(input: i, close: PretendCameras.isClose(i))
+        } else if let camera = camera(on: input) {
             CameraVideo(camera: camera, onPick: pick ? self.pick(camera) : nil).id(camera.id)
         } else if let n = store.ndi(input) {
             NDIVideo(source: n).id(n)
@@ -114,7 +125,10 @@ struct BusMonitor: View {
         }
     }
 
-    var keyOverlays: [String] {
+    /// Key pictures to lay over the shot: the NDI source, and the background to take out of it.
+    struct KeyPicture: Hashable { let ndi: String; let remove: String? }
+
+    var keyOverlays: [KeyPicture] {
         let s = atem.state
         let keys = store.config.keys.filter { k in
             guard let n = k.ndi, !n.isEmpty, n != store.ndi(input) else { return false }
@@ -122,7 +136,7 @@ struct BusMonitor: View {
             return title == "Live" ? k.isOn(s) : k.onNext(s)
         }
         var seen = Set<String>()
-        return keys.compactMap(\.ndi).filter { seen.insert($0).inserted }
+        return keys.compactMap { k in k.ndi.map { KeyPicture(ndi: $0, remove: k.remove) } }.filter { seen.insert($0.ndi).inserted }
     }
 
     /// Clicking a person on Next follows them. On Live, a click only switches who an
@@ -152,7 +166,9 @@ struct BusMonitor: View {
             }
             // Lower thirds and other keys with an NDI picture, laid over the shot when the
             // key is on it: on Live when it's on air, on Next when it will be after the take.
-            ForEach(keyOverlays, id: \.self) { n in NDIVideo(source: n, overlay: true).id("key-" + n) }
+            ForEach(keyOverlays, id: \.self) { k in
+                NDIVideo(source: k.ndi, overlay: true, remove: k.remove).id("key-" + k.ndi + (k.remove ?? ""))
+            }
         }
         // Video is shown square-cornered, the shape of the picture itself.
         .clipShape(Rectangle())
@@ -176,7 +192,7 @@ struct BusMonitor: View {
             }
         }
         .overlay(alignment: .bottomLeading) {
-            if camera != nil || store.ndi(input) != nil {
+            if camera != nil || store.ndi(input) != nil || pretend.shows(input) {
                 Text(store.label(input, atem.state)).font(.sans(15, .semibold)).foregroundStyle(.white)
                     .padding(.horizontal, 10).frame(height: 28)
                     .background(Capsule().fill(Color.black.opacity(0.6)))
@@ -227,6 +243,7 @@ struct SourceTile: View {
     @EnvironmentObject var ptz: PTZController
     @EnvironmentObject var store: ConfigStore
 
+    @ObservedObject var pretend = PretendCameras.shared
     var camera: PTZCamera? { ptz.pictured(on: source.input, store) }
     var isLive: Bool { atem.state.program[booth.me] == source.input }
     var isNext: Bool { atem.state.preview[booth.me] == source.input }
@@ -234,7 +251,9 @@ struct SourceTile: View {
     var body: some View {
         Button { atem.setPreview(source.input, me: booth.me) } label: {
             ZStack(alignment: .bottomLeading) {
-                if let camera {
+                if pretend.shows(source.input) {
+                    PretendCameraView(input: source.input, close: PretendCameras.isClose(source.input), tag: false)
+                } else if let camera {
                     CameraVideo(camera: camera).id(camera.id)
                 } else if let n = source.ndi, !n.isEmpty {
                     NDIVideo(source: n).id(n)
@@ -250,7 +269,7 @@ struct SourceTile: View {
                 }
                 .foregroundStyle(.white)
                 .padding(.horizontal, 8).frame(height: 26)
-                .background(Capsule().fill(Color.black.opacity(camera == nil && (source.ndi ?? "").isEmpty ? 0 : 0.6)))
+                .background(Capsule().fill(Color.black.opacity(camera == nil && (source.ndi ?? "").isEmpty && !pretend.shows(source.input) ? 0 : 0.6)))
                 .padding(6)
             }
             .frame(maxWidth: 220, maxHeight: .infinity)
@@ -271,21 +290,29 @@ struct SourceTile: View {
     }
 }
 
-/// Step 2: frame the camera that's on Next.
+/// Step 2: frame the camera that's on Next. When Next isn't a camera, the camera that's on
+/// Live: pan, tilt, zoom and focus then adjust it on air, marked so every move is seen to be live.
 struct FramePanel: View {
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
     @EnvironmentObject var ptz: PTZController
     @EnvironmentObject var store: ConfigStore
 
-    /// The camera on Next, if Next is a camera.
-    var target: PTZCamera? {
-        guard let i = atem.state.preview[booth.me] else { return nil }
-        return ptz.cameras.first { $0.atemInput == i && !$0.host.isEmpty }
-    }
+    var target: PTZCamera? { booth.cameraToFrame }
+    /// The camera being framed is on Live: everyone watching sees it move.
+    var onAir: Bool { booth.framingOnAir }
 
     var body: some View {
         VStack(alignment: .leading, spacing: T.s3) {
+            if let t = target, onAir {
+                HStack(spacing: 6) {
+                    Text("ON AIR").font(.sans(10, .bold)).tracking(1).foregroundStyle(T.onAction)
+                        .padding(.horizontal, 6).frame(height: 18)
+                        .background(RoundedRectangle(cornerRadius: T.rSM).fill(T.program))
+                    Text("Moving \(t.name) is seen live. Go slow.").font(.sans(11, .semibold)).foregroundStyle(T.program)
+                }
+                .help("Nothing on Next is a camera, so the joystick, zoom and arrow keys adjust \(t.name) on Live. Put a camera on Next to frame that one instead.")
+            }
             HStack(alignment: .center, spacing: T.s4) {
                 Joystick { x, y in ptz.drive(x: x, y: y) } onEnd: { ptz.stopDrive() }
                     .frame(width: 170, height: 170)
@@ -307,7 +334,7 @@ struct FramePanel: View {
             CameraSpeedDial()
             .overlay {
                 if target == nil {
-                    Text("Put a camera on Next to frame it")
+                    Text("Put a camera on Next or Live to frame it")
                         .font(.sans(13, .semibold)).foregroundStyle(T.ink)
                         .padding(.horizontal, T.s3).padding(.vertical, T.s2)
                         .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceRaised))
@@ -632,6 +659,8 @@ struct TakePanel: View {
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
     @EnvironmentObject var store: ConfigStore
+    @ObservedObject var bumpers = BumperPlayer.shared
+    @ObservedObject var preaching = Preaching.shared
 
     var body: some View {
         let me = booth.me
@@ -639,56 +668,128 @@ struct TakePanel: View {
         let fading = s.inTransition[me] ?? false
         let black = s.ftbBlack[me] ?? false
         VStack(alignment: .leading, spacing: T.s3) {
-            // The two ways to take Next live, side by side and the same size.
-            HStack(spacing: T.s2) {
-                Button { atem.auto(me: me) } label: {
-                    VStack(spacing: 2) {
-                        Text(fading ? "FADING" : "FADE").font(.sans(24, .bold))
-                        Text(fading ? "\(store.label(s.program[me], s)) to \(store.label(s.preview[me], s))"
-                                    : "\(String(format: "%.1f", Double(s.mixRate[me] ?? 30) / 30)) s · Return")
-                            .font(.sans(11, .medium)).opacity(0.85).lineLimit(1).minimumScaleFactor(0.7)
+            // 1. Take live: the two ways to take Next live, side by side.
+            VStack(alignment: .leading, spacing: T.s1) {
+                SectionTitle(title: "Take live", hint: "Next becomes Live")
+                HStack(spacing: T.s2) {
+                    Button { Booth.shared.fade() } label: {
+                        VStack(spacing: 2) {
+                            Text(fading ? "FADING" : "FADE").font(.sans(24, .bold))
+                            Text(fading ? "\(store.label(s.program[me], s)) to \(store.label(s.preview[me], s))"
+                                        : "\(String(format: "%.1f", Double(s.mixRate[me] ?? 30) / 30)) s · Return")
+                                .font(.sans(11, .medium)).opacity(0.85).lineLimit(1).minimumScaleFactor(0.7)
+                        }
+                        .foregroundStyle(.white).padding(.horizontal, 4)
+                        .frame(width: Self.wide, height: 80)
+                        .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.program.opacity(fading ? 0.55 : 1)))
+                        // How far the fade has run, along the bottom edge.
+                        .overlay(alignment: .bottomLeading) {
+                            if fading { Rectangle().fill(Color.white).frame(width: Self.wide * min(1, max(0, s.position[me] ?? 0)), height: 5) }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: T.rMD))
+                        .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(Color.white.opacity(0.25)))
+                        .contentShape(Rectangle())
                     }
-                    .foregroundStyle(.white).padding(.horizontal, 4)
-                    .frame(width: 121, height: 92)
-                    .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.program.opacity(fading ? 0.55 : 1)))
-                    // How far the fade has run, along the bottom edge.
-                    .overlay(alignment: .bottomLeading) {
-                        if fading { Rectangle().fill(Color.white).frame(width: 121 * min(1, max(0, s.position[me] ?? 0)), height: 5) }
+                    .buttonStyle(PressStyle())
+                    .help("Fade from Live to Next (Return)")
+                    Button { Booth.shared.cut() } label: {
+                        VStack(spacing: 2) {
+                            Text("CUT").font(.sans(24, .bold))
+                            Text("Space").font(.sans(11, .medium)).opacity(0.85)
+                        }
+                        .foregroundStyle(T.ink)
+                        .frame(width: Self.wide, height: 80)
+                        .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceRaised))
+                        .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(T.lineStrong))
+                        .contentShape(Rectangle())
                     }
-                    .clipShape(RoundedRectangle(cornerRadius: T.rMD))
-                    .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(Color.white.opacity(0.25)))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressStyle())
-                .help("Fade from Live to Next (Return)")
-                Button { atem.cut(me: me) } label: {
-                    VStack(spacing: 2) {
-                        Text("CUT").font(.sans(24, .bold))
-                        Text("Space").font(.sans(11, .medium)).opacity(0.85)
-                    }
-                    .foregroundStyle(T.ink)
-                    .frame(width: 121, height: 92)
-                    .background(RoundedRectangle(cornerRadius: T.rMD).fill(T.surfaceRaised))
-                    .overlay(RoundedRectangle(cornerRadius: T.rMD).stroke(T.lineStrong))
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(PressStyle())
-                .help("Switch to Next instantly (Space)")
-            }
-            // Under them, the things that are on or off: black, then keys such as lower
-            // thirds. Lit while on air, press to turn on or off.
-            LazyVGrid(columns: [GridItem(.fixed(121), spacing: T.s2), GridItem(.fixed(121))], alignment: .leading, spacing: T.s2) {
-                let ftb = s.ftbInTransition[me] ?? false
-                PanelButton(title: "BLACK", subtitle: black ? "IN BLACK" : (ftb ? "FADING" : "OFF"), lit: black || ftb ? T.program : nil,
-                            width: 121, height: 48, titleSize: 14, blink: black) { atem.fadeToBlack(me: me) }
-                    .help(black ? "Fade back up from black" : "Fade everything to black")
-                ForEach(store.config.keys) { k in
-                    let on = k.isOn(s)
-                    PanelButton(title: k.label.uppercased(), subtitle: on ? "ON AIR" : "OFF", lit: on ? T.program : nil,
-                                width: 121, height: 48, titleSize: 13) { k.toggle(atem) }
-                        .help(on ? "Take \(k.label) off (\(k.target))" : "Put \(k.label) on (\(k.target))")
+                    .buttonStyle(PressStyle())
+                    .help("Switch to Next instantly (Space)")
                 }
             }
+            // 2. On / Off: things that stay on until pressed again. Lit red while on.
+            VStack(alignment: .leading, spacing: T.s1) {
+                SectionTitle(title: "On / Off", hint: "press again to turn off")
+                LazyVGrid(columns: Self.columns, alignment: .leading, spacing: T.s2) {
+                    let ftb = s.ftbInTransition[me] ?? false
+                    PanelButton(title: "BLACK", subtitle: black ? "IN BLACK" : (ftb ? "FADING" : "OFF"), lit: black || ftb ? T.program : nil,
+                                width: Self.button, height: 48, titleSize: 13, blink: black, icon: "power") { atem.fadeToBlack(me: me) }
+                        .help(black ? "Fade back up from black" : "Fade everything to black")
+                    ForEach(store.config.keys) { k in
+                        let on = k.isOn(s)
+                        PanelButton(title: k.label.uppercased(), subtitle: on ? "ON AIR" : "OFF", lit: on ? T.program : nil,
+                                    width: Self.button, height: 48, titleSize: 13, icon: "power") { k.toggle(atem) }
+                            .help(on ? "Take \(k.label) off (\(k.target))" : "Put \(k.label) on (\(k.target))")
+                    }
+                    // The switcher's Preaching On and Off macros on one button: lit after On ran,
+                    // and the next press runs Off. Shown when the switcher has both macros.
+                    if let m = preaching.macros {
+                        let running = s.macroRunning == m.on || s.macroRunning == m.off
+                        PanelButton(title: "PREACHING", subtitle: running ? "RUNNING" : (preaching.on ? "ON" : "OFF"),
+                                    lit: running ? T.warning : (preaching.on ? T.program : nil),
+                                    width: Self.button, height: 48, titleSize: 13, blink: running, icon: "power") { preaching.toggle() }
+                            .disabled(s.macroRunning != nil)
+                            .help(preaching.on ? "Run the switcher's \(s.macros[m.off] ?? "Preaching Off") macro"
+                                               : "Run the switcher's \(s.macros[m.on] ?? "Preaching On") macro")
+                    }
+                }
+            }
+            // 3. Stream videos: bumper videos in FreeShow, stream only. One press plays it and
+            // fades to it, and it fades back by itself at the end. Pressed again while it plays,
+            // it ends early; another bumper pressed while one plays takes over.
+            if !store.config.freeshow.host.isEmpty && !store.config.freeshow.bumpers.isEmpty {
+                VStack(alignment: .leading, spacing: T.s1) {
+                    SectionTitle(title: "Stream videos", hint: store.config.freeshow.streamOnly ? "stream only · press again to stop" : "press again to stop",
+                                 color: T.accent)
+                    LazyVGrid(columns: Self.columns, alignment: .leading, spacing: T.s2) {
+                        ForEach(store.config.freeshow.bumpers) { b in
+                            let mine = bumpers.current?.id == b.id
+                            PanelButton(title: b.name.uppercased(), subtitle: bumperSubtitle(mine),
+                                        lit: mine ? (bumpers.phase == .playing ? T.program : T.warning) : nil,
+                                        width: Self.button, height: 48, titleSize: 12,
+                                        icon: mine ? "stop.fill" : (b.loop ? "repeat" : "play.fill"), outline: T.accent) {
+                                if mine { bumpers.stop() } else { bumpers.play(b) }
+                            }
+                            // Another bumper can take over while one plays, but not while one ends.
+                            .disabled(bumpers.phase == .ending && !mine)
+                            .opacity(bumpers.phase == .ending && !mine ? 0.45 : 1)
+                            .help(mine ? "End \(b.name) now and fade back" + (b.loop ? " (it loops until you do)" : "")
+                                  : bumpers.phase == .idle ? "Play \(b.name) in FreeShow, fade to it, and fade back when it ends"
+                                  : "Switch to \(b.name) on the stream, with no fade")
+                        }
+                    }
+                }
+            }
+            if let p = bumpers.problem {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(p).font(.sans(11, .semibold)).foregroundStyle(T.warning).fixedSize(horizontal: false, vertical: true)
+                    Button { bumpers.problem = nil } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)) }
+                        .buttonStyle(.plain).foregroundStyle(T.inkSubtle)
+                }
+                .frame(width: Self.width, alignment: .leading)
+            }
+        }
+    }
+}
+
+extension TakePanel {
+    /// Three buttons across, so each section fits on one row.
+    static let button: CGFloat = 112
+    static let width: CGFloat = button * 3 + T.s2 * 2
+    /// Fade and Cut share the row half and half.
+    static var wide: CGFloat { (width - T.s2) / 2 }
+    static var columns: [GridItem] { Array(repeating: GridItem(.fixed(button), spacing: T.s2), count: 3) }
+
+    /// What a bumper button says under its name: PLAY, STARTING, the time left, or ENDING.
+    func bumperSubtitle(_ mine: Bool) -> String {
+        guard mine else { return bumpers.phase == .idle ? "PLAY" : "SWITCH" }
+        switch bumpers.phase {
+        case .starting: return "STARTING"
+        case .ending: return "ENDING"
+        case .playing where bumpers.current?.loop == true: return "LOOPING"
+        default:
+            let t = Int((bumpers.timeLeft ?? 0).rounded(.up))
+            return String(format: "ON AIR %d:%02d", t / 60, t % 60)
         }
     }
 }

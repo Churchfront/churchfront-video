@@ -3,6 +3,14 @@ import Combine
 import CueATEM
 
 /// One tile in the volunteer's source row: an ATEM input, with an optional friendlier name.
+/// A fader on the Operate page's audio mixer: an audio source on the switcher (a video input
+/// by number, XLR 1001, RCA 1201, media players 2001 and 2002) and what to call it.
+struct AudioChannel: Codable, Hashable, Identifiable {
+    var input: Int
+    var label: String?
+    var id: Int { input }
+}
+
 struct VolunteerSource: Codable, Hashable, Identifiable {
     var input: Int
     var label: String?
@@ -23,6 +31,10 @@ struct KeyButton: Codable, Hashable, Identifiable {
     /// An NDI source with alpha showing this key (such as CueScreens' lower thirds), laid
     /// over the Next and Live pictures when the key is on them.
     var ndi: String? = nil
+    /// When that picture has no alpha, the background to take out of it for the preview:
+    /// "green" or "blue" (a chroma key, such as FreeShow lower thirds on green) or "black"
+    /// (a luma key). Missing: the picture's own alpha is used.
+    var remove: String? = nil
     var id: String { "\(label)|\(me ?? 0)|\(keyer ?? 0)|\(dsk ?? 0)" }
 
     func isOn(_ s: ATEMState) -> Bool {
@@ -54,6 +66,104 @@ struct KeyButton: Codable, Hashable, Identifiable {
 
 /// A screen (or other destination) fed by one or more switcher aux outputs, counted from 1.
 /// Auxes listed together switch together, such as a left and right pair.
+/// The Zowietek encoder: { "host": "192.168.0.50", "streams": [1], "recorder": "usb1_0" }.
+/// Its login is kept in the Keychain, not here.
+struct ZowietekSetup: Codable, Equatable {
+    /// The box's IP address. Empty: no Zowietek, and Stream and Record use the switcher.
+    var host = ""
+    /// The saved stream destinations (by the box's index) the Stream button starts. Missing: all of them.
+    var streams: [Int]?
+    /// Where Record records: "usb1_0", "sdcard_0" or "nas1_0". Missing: whichever storage is in.
+    var recorder: String?
+
+    init(host: String = "", streams: [Int]? = nil, recorder: String? = nil) { self.host = host; self.streams = streams; self.recorder = recorder }
+
+    private enum Keys: String, CodingKey { case host, streams, recorder }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        streams = try c.decodeIfPresent([Int].self, forKey: .streams)
+        recorder = try c.decodeIfPresent(String.self, forKey: .recorder)
+    }
+}
+
+/// FreeShow and its bumper videos: { "host": "192.168.0.60", "input": 3,
+///   "bumpers": [ { "name": "Welcome", "path": "C:\\Videos\\welcome.mp4" } ] }.
+/// A bumper button plays the video in FreeShow, fades to its input, and fades back when it ends.
+struct FreeShowSetup: Codable, Equatable {
+    /// The FreeShow computer's IP address. Empty: no bumper buttons.
+    var host = ""
+    /// FreeShow's REST port (Settings > Connections). 5506 unless changed there.
+    var port = 5506
+    /// The switcher input FreeShow's output feeds.
+    var input = 3
+    var bumpers: [Bumper] = []
+    /// Play bumpers on the stream output only: while one plays, the outputs in `lockOutputs`
+    /// are locked in FreeShow (so the video skips them), and the stream output's style is
+    /// lifted so the video shows; both are put back after.
+    var streamOnly = false
+    /// FreeShow's stream output, by name or id.
+    var streamOutput = "Live Stream"
+    /// The stream output's style id, put back after the bumper. Empty: its style isn't lifted.
+    var streamStyle = ""
+    /// FreeShow output ids kept off while a bumper plays ("default" is the first, usually the projector).
+    var lockOutputs = ["default"]
+
+    init(host: String = "", port: Int = 5506, input: Int = 3, bumpers: [Bumper] = [],
+         streamOnly: Bool = false, streamOutput: String = "Live Stream", streamStyle: String = "", lockOutputs: [String] = ["default"]) {
+        self.host = host; self.port = port; self.input = input; self.bumpers = bumpers
+        self.streamOnly = streamOnly; self.streamOutput = streamOutput; self.streamStyle = streamStyle; self.lockOutputs = lockOutputs
+    }
+
+    private enum Keys: String, CodingKey { case host, port, input, bumpers, streamOnly, streamOutput, streamStyle, lockOutputs }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        host = try c.decodeIfPresent(String.self, forKey: .host) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 5506
+        input = try c.decodeIfPresent(Int.self, forKey: .input) ?? 3
+        bumpers = try c.decodeIfPresent([Bumper].self, forKey: .bumpers) ?? []
+        streamOnly = try c.decodeIfPresent(Bool.self, forKey: .streamOnly) ?? false
+        streamOutput = try c.decodeIfPresent(String.self, forKey: .streamOutput) ?? "Live Stream"
+        streamStyle = try c.decodeIfPresent(String.self, forKey: .streamStyle) ?? ""
+        lockOutputs = try c.decodeIfPresent([String].self, forKey: .lockOutputs) ?? ["default"]
+    }
+}
+
+/// A short video FreeShow plays full screen, such as a welcome or countdown.
+struct Bumper: Codable, Hashable, Identifiable {
+    var name: String
+    /// Where the file is on the FreeShow computer.
+    var path: String
+    /// Plays over and over until stopped (or another bumper takes over), instead of once.
+    var loop = false
+    /// While it plays, the other sound sources fade down so only the video is heard, and
+    /// fade back up when it ends.
+    var fadeSound = false
+    /// Name and file together, so the setup file needs no ids.
+    var id: String { name + "\u{1}" + path }
+
+    init(name: String, path: String, loop: Bool = false, fadeSound: Bool = false) {
+        self.name = name; self.path = path; self.loop = loop; self.fadeSound = fadeSound
+    }
+
+    private enum Keys: String, CodingKey { case name, path, loop, fadeSound }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: Keys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? "Bumper"
+        path = try c.decodeIfPresent(String.self, forKey: .path) ?? ""
+        loop = try c.decodeIfPresent(Bool.self, forKey: .loop) ?? false
+        fadeSound = try c.decodeIfPresent(Bool.self, forKey: .fadeSound) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(name, forKey: .name)
+        try c.encode(path, forKey: .path)
+        if loop { try c.encode(true, forKey: .loop) }
+        if fadeSound { try c.encode(true, forKey: .fadeSound) }
+    }
+}
+
 struct ScreenOutput: Codable, Hashable, Identifiable {
     var name: String
     var aux: [Int]
@@ -163,10 +273,18 @@ struct CueConfig: Codable, Equatable {
     /// Changes to the follow-shot framing, by size: "shoulders", "waist", "full".
     var framing: [String: FramingRule] = [:]
     var trackTuning = TrackTuning()
+    /// A Zowietek encoder that does the streaming and recording. When set, the top bar's
+    /// Stream and Record buttons run it instead of the switcher.
+    var zowietek = ZowietekSetup()
+    /// FreeShow, for the operator's bumper buttons.
+    var freeshow = FreeShowSetup()
+    /// The faders on the Operate page, left to right. Left out: every input whose audio is
+    /// on or follows video, and the XLR and RCA inputs.
+    var audio: [AudioChannel]?
 
     init() {}
 
-    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning }
+    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning, zowietek, freeshow, audio }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -185,6 +303,9 @@ struct CueConfig: Codable, Equatable {
         routes = try c.decodeIfPresent([RouteButton].self, forKey: .routes) ?? []
         framing = try c.decodeIfPresent([String: FramingRule].self, forKey: .framing) ?? [:]
         trackTuning = try c.decodeIfPresent(TrackTuning.self, forKey: .trackTuning) ?? TrackTuning()
+        zowietek = try c.decodeIfPresent(ZowietekSetup.self, forKey: .zowietek) ?? ZowietekSetup()
+        freeshow = try c.decodeIfPresent(FreeShowSetup.self, forKey: .freeshow) ?? FreeShowSetup()
+        audio = try c.decodeIfPresent([AudioChannel].self, forKey: .audio)
     }
 }
 
@@ -317,6 +438,7 @@ final class ConfigStore: ObservableObject {
         b.ptz.manualSpeed = config.ptzSpeed
         let me = max(0, config.me - 1)
         if b.me != me { b.me = me }
+        ZowietekLink.shared.apply(config.zowietek)
         guard !readOnly else { return }
         if b.atem.host != config.atemHost { b.atem.connect(config.atemHost) }
         if b.ptz.cameras != config.cameras { b.ptz.cameras = config.cameras }

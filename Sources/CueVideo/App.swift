@@ -4,6 +4,17 @@ import CueATEM
 
 /// What the whole app shares: the switcher, the cameras and the operator's settings.
 final class Booth: ObservableObject {
+    /// The volunteer Fade and Cut: change the camera, and leave keys and lower thirds as they
+    /// are. If the switcher has a key tied to the next transition (each fade would flip it
+    /// on or off), the tie is taken off first. The Full Switcher page still follows ties.
+    func fade() { untieKeys(); atem.auto(me: me) }
+    func cut() { untieKeys(); atem.cut(me: me) }
+
+    private func untieKeys() {
+        let sel = atem.state.nextSelection[me] ?? 1
+        if sel != 1 { atem.setNextSelection(1, me: me) }
+    }
+
     static let shared = Booth()
     let atem = ATEMClient()
     let ptz = PTZController(load: ProcessInfo.processInfo.environment["CUEVIDEO_FAKECAMS"] == nil)
@@ -30,11 +41,22 @@ final class Booth: ObservableObject {
     /// Opens a page of the Engineer view.
     func show(_ s: EngineerSection) { section = s; view = .engineer }
 
-    /// The camera on Next, which the camera controls and the Camera menu act on.
+    /// The camera on Next, which saved shots, exposure and the Camera menu act on.
     var cameraOnNext: PTZCamera? {
         let next = atem.state.preview[me]
         return ptz.cameras.first { $0.atemInput == next && !$0.host.isEmpty }
     }
+
+    /// The camera the joystick, zoom, focus and arrow keys move: the one on Next, or when
+    /// Next isn't a camera, the one on Live, adjusted on air.
+    var cameraToFrame: PTZCamera? {
+        if let c = cameraOnNext { return c }
+        let live = atem.state.program[me]
+        return ptz.cameras.first { $0.atemInput == live && !$0.host.isEmpty }
+    }
+
+    /// The camera being framed is the one on Live.
+    var framingOnAir: Bool { cameraOnNext == nil && cameraToFrame != nil }
     private var heldArrows: Set<UInt16> = []
     /// The title of the volunteer's window (the WindowGroup in CueVideoApp).
     static let mainWindowTitle = "Churchfront Video"
@@ -48,6 +70,47 @@ final class Booth: ObservableObject {
     }
 
     var connectedOnce: Bool { !atem.state.inputs.isEmpty }
+
+    /// Offline mode, for when the switcher can't be reached: the Operate screen runs against a
+    /// pretend switcher with the setup's sources, keys and screens, so shots, cameras and the
+    /// buttons can be tried. Nothing goes to the switcher. Connecting again ends it.
+    func goOffline() {
+        atem.startOffline(Self.offlineState(store.config))
+    }
+
+    /// Reaches for the real switcher again, leaving offline mode.
+    func goOnline() {
+        atem.connect(store.config.atemHost)
+    }
+
+    static func offlineState(_ c: CueConfig) -> ATEMState {
+        var s = ATEMState()
+        s.product = "Offline mode"
+        // Stream and Record show in the top bar, as they do on a switcher that has them.
+        s.hasStreaming = true; s.hasRecording = true
+        func add(_ id: Int, _ name: String) { s.inputs[id] = ATEMInput(id: id, long: name, short: String(name.prefix(4)).uppercased()) }
+        add(0, "Black")
+        add(1000, "Color Bars")
+        let ids = c.sources.map(\.input) + c.cameras.compactMap(\.atemInput)
+        for src in c.sources { add(src.input, src.label.flatMap { $0.isEmpty ? nil : $0 } ?? "Input \(src.input)") }
+        for cam in c.cameras { if let i = cam.atemInput, s.inputs[i] == nil { add(i, cam.name) } }
+        let bus = ids.isEmpty ? [0, 1000] : ids
+        let mes = max(1, c.me, (c.keys.compactMap(\.me).max() ?? 1))
+        for m in 0..<mes {
+            s.program[m] = bus[0]
+            s.preview[m] = bus.count > 1 ? bus[1] : 0
+            s.style[m] = 0; s.nextSelection[m] = 1; s.mixRate[m] = 30
+            s.inTransition[m] = false; s.ftbBlack[m] = false
+            let keyers = c.keys.filter { ($0.me ?? 1) - 1 == m }.compactMap(\.keyer).max() ?? 1
+            s.keyOnAir[m] = Dictionary(uniqueKeysWithValues: (0..<max(1, keyers)).map { ($0, false) })
+        }
+        let dsks = max(2, c.keys.compactMap(\.dsk).max() ?? 0)
+        for d in 0..<dsks { s.dskOnAir[d] = false; s.dskTie[d] = false }
+        let auxes = c.screens.flatMap(\.aux).max() ?? 0
+        for a in 0..<auxes { s.aux[a] = 10010 }
+        if auxes > 0 { add(10010, "Program") }
+        return s
+    }
 
     /// Keyboard: 1 to 9 and 0 put that tile of the volunteer's source row on Next, shift
     /// puts it on Live, space cuts, return fades, arrows move the camera on Next.
@@ -64,9 +127,9 @@ final class Booth: ObservableObject {
         if e.modifierFlags.contains(.command) { return false }
         let arrows: [UInt16: (Double, Double)] = [123: (-0.6, 0), 124: (0.6, 0), 125: (0, -0.6), 126: (0, 0.6)]
         if let a = arrows[e.keyCode] {
-            // Only the camera on Next moves, as with the joystick.
-            let next = atem.state.preview[me]
-            guard ptz.cameras.contains(where: { $0.atemInput == next && $0.id == ptz.selected }) else {
+            // Only the camera being framed moves, as with the joystick: the one on Next, or the
+            // one on Live when Next isn't a camera.
+            guard let framing = cameraToFrame, framing.id == ptz.selected else {
                 heldArrows.removeAll(); ptz.stopDrive(); return true
             }
             if down { heldArrows.insert(e.keyCode) } else { heldArrows.remove(e.keyCode) }
@@ -78,11 +141,11 @@ final class Booth: ObservableObject {
         }
         guard down, !e.isARepeat else { return down }
         switch e.keyCode {
-        case 49: atem.cut(me: me); return true
-        case 36, 76: atem.auto(me: me); return true
+        case 49: cut(); return true
+        case 36, 76: fade(); return true
         default: break
         }
-        // Q W E R T / A S D F G: the shot deck's tiles, for the camera on Next. [ and ] turn its page.
+        // Q W E R T Y U I / A S D F G H J K: the shot deck's tiles, for the camera on Next. [ and ] turn its page.
         if !e.modifierFlags.contains(.option), !e.modifierFlags.contains(.control),
            let cam = cameraOnNext, (atem.state.tally[cam.atemInput ?? -1] ?? 0) & 1 == 0 {
             let deck = ShotDeckState.shared
@@ -135,6 +198,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             booth.ptz.cameras = cams
         }
         booth.store.attach(booth)
+        // A shot's picture is taken when it's saved or updated to now, never when it's recalled.
+        booth.ptz.onShotSaved = { [weak booth] cam, shot in
+            guard let c = booth?.ptz.cameras.first(where: { $0.id == cam }) else {
+                BumperPlayer.write("shot saved for a camera that isn't in the list"); return
+            }
+            ShotPictures.shared.capture(c, shot: shot)
+        }
         AutoTracker.shared.attach()
         // Claude's way in (through the CueVideo MCP server). Not during self-tests, which
         // may run beside the real app.
@@ -205,8 +275,8 @@ struct BoothCommands: Commands {
         // can see what they're about to change.
         CommandMenu("Switcher") {
             Group {
-            Button("Cut (Space)") { booth.atem.cut(me: booth.me) }
-            Button("Fade (Return)") { booth.atem.auto(me: booth.me) }
+            Button("Cut (Space)") { booth.cut() }
+            Button("Fade (Return)") { booth.fade() }
             Button("Fade to Black") { booth.atem.fadeToBlack(me: booth.me) }
             if !store.config.keys.isEmpty {
                 Divider()

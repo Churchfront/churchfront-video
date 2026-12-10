@@ -45,7 +45,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
         switch self {
         case .switcher: return "Where the ATEM is, and which mix the operator runs."
         case .sources: return "The tiles the operator can put on Next, left to right."
-        case .keys: return "On and off buttons under Fade and Cut, such as lower thirds."
+        case .keys: return "On and off buttons under Fade and Cut, such as lower thirds, and FreeShow bumper videos."
         case .cameras: return "The PTZ cameras, the switcher input each one feeds, and their saved shots."
         case .tracking: return "How auto tracking follows a person."
         case .assistant: return "Let Claude set up and run Churchfront Video for you, in plain words."
@@ -80,9 +80,9 @@ struct SetupTab: View {
             PageHeader(title: "Setup", purpose: page.purpose, help: page.help)
             Segments(items: SetupPage.allCases.map { ($0.title, $0.rawValue) }, selection: $pageRaw)
             switch page {
-            case .switcher: switcher
+            case .switcher: switcher; ZowietekCard()
             case .sources: sources
-            case .keys: keyButtons
+            case .keys: keyButtons; FreeShowCard()
             case .cameras: cameras
             case .tracking: tracking
             case .assistant: AssistantSetup()
@@ -202,8 +202,19 @@ struct SetupTab: View {
                     NDIPicker(selection: k.ndi, none: "No preview") { v in store.update { c in
                         if let i = c.keys.firstIndex(of: k) { c.keys[i].ndi = v }
                     } }
-                    .frame(width: 280)
-                    .help("An NDI source with alpha showing this key, such as Churchfront Screens' lower thirds sent to NDI with alpha. It's laid over the Next and Live pictures when the key is on them.")
+                    .frame(width: 240)
+                    .help("An NDI source showing this key, such as Churchfront Screens' lower thirds sent to NDI with alpha, or FreeShow's NDI. It's laid over the Next and Live pictures when the key is on them.")
+                    Picker("", selection: Binding(get: { k.remove ?? "" }, set: { v in store.update { c in
+                        if let i = c.keys.firstIndex(of: k) { c.keys[i].remove = v.isEmpty ? nil : v }
+                    } })) {
+                        Text("Keep its alpha").tag("")
+                        Text("Remove green").tag("green")
+                        Text("Remove blue").tag("blue")
+                        Text("Remove black").tag("black")
+                    }
+                    .labelsHidden().pickerStyle(.menu).frame(width: 140)
+                    .disabled((k.ndi ?? "").isEmpty)
+                    .help("For a preview picture without alpha, the background to take out, as the switcher's key does: green or blue for a chroma key (FreeShow lower thirds on green), black for a luma key.")
                     Spacer(minLength: 0)
                     IconButton(icon: "trash", help: "Remove this button") { store.update { $0.keys.removeAll { $0 == k } } }
                 }
@@ -316,6 +327,266 @@ struct SetupTab: View {
             }
         }
         .frame(maxWidth: 760, alignment: .leading)
+    }
+}
+
+/// The Zowietek encoder that streams and records: its address, its login (kept in the
+/// Keychain), which of its saved streams the Stream button starts, and where Record records.
+struct ZowietekCard: View {
+    @EnvironmentObject var store: ConfigStore
+    @ObservedObject var zowie = ZowietekLink.shared
+    @State private var host = Booth.shared.store.config.zowietek.host
+    @State private var user = SavedLogin.zowietek.savedUser ?? "admin"
+    @State private var password = ""
+    @State private var saved = SavedLogin.zowietek.isSaved
+    @State private var note: String?
+
+    var body: some View {
+        Card(title: "Zowietek encoder",
+             help: "Set this when a Zowietek box (ZowieBox, ZowieCam or ZowiePTZ) does the streaming and recording. The top bar's Stream and Record buttons then start and stop it instead of the switcher. Stream destinations and keys are set on the Zowietek's own web page. The login is kept in this Mac's Keychain, not in the setup file; the factory login is admin / admin.") {
+            row("Address") {
+                TextField("IP address, such as 192.168.0.50", text: $host).textFieldStyle(CueFieldStyle()).frame(width: 240)
+                    .onSubmit(saveHost)
+                Button(store.config.zowietek.host.isEmpty ? "Connect" : "Save") { saveHost() }.buttonStyle(CueButton(kind: .primary))
+                if !store.config.zowietek.host.isEmpty {
+                    Button("Remove") { host = ""; store.update { $0.zowietek = ZowietekSetup() } }.buttonStyle(CueButton(kind: .danger))
+                }
+            }
+            row("Login") {
+                TextField("User name", text: $user).textFieldStyle(CueFieldStyle()).frame(width: 140)
+                SecureField(saved ? "Saved (type to replace)" : "Password", text: $password).textFieldStyle(CueFieldStyle()).frame(width: 180)
+                Button("Save") {
+                    let u = user.trimmingCharacters(in: .whitespaces)
+                    guard !u.isEmpty, !password.isEmpty else { note = "Enter both the user name and the password."; return }
+                    if SavedLogin.zowietek.save(user: u, password: password) {
+                        password = ""; saved = true; note = "Saved in the Keychain."
+                        zowie.loginChanged()
+                    } else { note = "The Keychain didn't accept it. Try again." }
+                }
+                .buttonStyle(CueButton())
+                if saved {
+                    Button("Remove") { SavedLogin.zowietek.clear(); saved = false; password = ""; note = "Removed."; zowie.loginChanged() }
+                        .buttonStyle(CueButton(kind: .danger))
+                }
+                if let note { Text(note).font(.sans(12)).foregroundStyle(T.inkMuted) }
+            }
+            if !store.config.zowietek.host.isEmpty {
+                if let st = zowie.state {
+                    row("Stream button starts") {
+                        if st.streams.isEmpty {
+                            Text("No streams saved on the Zowietek yet. Add one on its web page (http://\(store.config.zowietek.host)).")
+                                .font(.sans(12)).foregroundStyle(T.warning)
+                        } else {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(st.streams) { s in
+                                    HStack(spacing: T.s2) {
+                                        Toggle(s.name, isOn: Binding(get: { zowie.chosenStreams(st).contains(s) },
+                                                                    set: { choose(s.index, $0, all: st.streams.map(\.index)) }))
+                                            .toggleStyle(.checkbox).font(.sans(13))
+                                        Text(s.online ? "live now" : s.failed ? "couldn't connect" : s.on ? "connecting" : "off")
+                                            .font(.sans(11)).foregroundStyle(s.online ? T.success : s.failed ? T.danger : T.inkSubtle)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    row("Record to") {
+                        if st.recorders.isEmpty {
+                            Text("The Zowietek didn't list any storage.").font(.sans(12)).foregroundStyle(T.warning)
+                        } else {
+                            Segments(items: [("Whichever is in", "")] + st.recorders.map { ("\($0.name)\($0.mounted ? "" : " (empty)")", $0.index) },
+                                     selection: Binding(get: { store.config.zowietek.recorder ?? "" },
+                                                        set: { v in store.update { $0.zowietek.recorder = v.isEmpty ? nil : v } }))
+                            if let r = zowie.recorder(st), let free = r.freeMB {
+                                Text("\(r.name): \(free / 1024) GB free").font(.sans(12)).foregroundStyle(T.inkMuted)
+                            }
+                        }
+                    }
+                }
+                if let p = zowie.problem {
+                    Text(p).font(.sans(12, .semibold)).foregroundStyle(T.danger).fixedSize(horizontal: false, vertical: true)
+                } else if zowie.state == nil {
+                    Text("Reaching the Zowietek…").font(.sans(12)).foregroundStyle(T.inkSubtle)
+                }
+            }
+        }
+        .frame(maxWidth: 760, alignment: .leading)
+    }
+
+    private func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: T.s3) {
+            Text(label).font(.sans(12, .semibold)).foregroundStyle(T.inkMuted).frame(width: 130, alignment: .leading)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func saveHost() {
+        let h = host.trimmingCharacters(in: .whitespaces)
+        store.update { $0.zowietek.host = h }
+    }
+
+    /// Ticks or unticks a stream. Ticking every one goes back to "all" (nil), so streams added
+    /// on the box later are started too.
+    private func choose(_ index: Int, _ on: Bool, all: [Int]) {
+        store.update { c in
+            var set = Set(c.zowietek.streams ?? all)
+            if on { set.insert(index) } else { set.remove(index) }
+            c.zowietek.streams = set.isSuperset(of: all) ? nil : all.filter(set.contains)
+        }
+    }
+}
+
+/// FreeShow and its bumper videos: the buttons under Fade and Cut that play one and fade to it.
+struct FreeShowCard: View {
+    @EnvironmentObject var store: ConfigStore
+    @State private var host = Booth.shared.store.config.freeshow.host
+    @State private var port = String(Booth.shared.store.config.freeshow.port)
+    @State private var password = ""
+    @State private var saved = SavedLogin.freeshow.isSaved
+    @State private var note: String?
+    @State private var newName = ""
+    @State private var newPath = ""
+    @State private var testing: String?
+    @State private var fillNote: String?
+
+    /// Fills the stream-only fields from FreeShow's settings on this Mac.
+    private func fillFromLocal() {
+        guard let outs = LocalFreeShow.outputs(), !outs.isEmpty else { fillNote = "No FreeShow outputs found on this Mac."; return }
+        let stream = outs.first { $0.ndi } ?? outs.first { $0.name.lowercased().contains("stream") }
+        guard let stream else { fillNote = "None of FreeShow's outputs sends NDI or is called stream. Fill these in by hand."; return }
+        let others = outs.filter { $0.id != stream.id }
+        store.update { c in
+            c.freeshow.streamOutput = stream.name
+            c.freeshow.streamStyle = stream.style
+            c.freeshow.lockOutputs = others.map(\.id)
+        }
+        fillNote = "Stream output: \(stream.name) (style \(stream.style.isEmpty ? "none" : stream.style)). Kept off: " +
+            (others.isEmpty ? "nothing else" : others.map { "\($0.name) (\($0.id))" }.joined(separator: ", ")) + "."
+    }
+
+    var body: some View {
+        let fs = store.config.freeshow
+        Card(title: "FreeShow bumpers",
+             help: "Bumper buttons under Fade and Cut play a video in FreeShow, fade the switcher to FreeShow's input once it's running, and fade back to what was Live when it ends. Turn on FreeShow's API in FreeShow: Settings > Connections. The video files must be on the FreeShow computer; type their path there. If FreeShow has an API password, save it here (kept in this Mac's Keychain).") {
+            row("FreeShow at") {
+                TextField("IP address of the FreeShow computer", text: $host).textFieldStyle(CueFieldStyle()).frame(width: 220)
+                    .onSubmit(saveAddress)
+                TextField("5506", text: $port).textFieldStyle(CueFieldStyle()).frame(width: 64).onSubmit(saveAddress)
+                Button(fs.host.isEmpty ? "Connect" : "Save") { saveAddress() }.buttonStyle(CueButton(kind: .primary))
+                Button("Test") { test() }.buttonStyle(CueButton())
+                if let testing { Text(testing).font(.sans(12)).foregroundStyle(T.inkMuted).fixedSize(horizontal: false, vertical: true) }
+            }
+            row("Plays on input") {
+                Stepper(value: Binding(get: { fs.input }, set: { v in store.update { $0.freeshow.input = max(1, v) } }), in: 1...9999) {
+                    Text("\(fs.input): \(store.label(fs.input, Booth.shared.atem.state))").font(.sans(13))
+                }
+                Text("The switcher input FreeShow's output feeds.").font(.sans(12)).foregroundStyle(T.inkSubtle)
+            }
+            row("API password") {
+                SecureField(saved ? "Saved (type to replace)" : "Only if set in FreeShow", text: $password).textFieldStyle(CueFieldStyle()).frame(width: 200)
+                Button("Save") {
+                    guard !password.isEmpty else { note = "Type the password first."; return }
+                    if SavedLogin.freeshow.save(user: "api", password: password) { password = ""; saved = true; note = "Saved in the Keychain." }
+                    else { note = "The Keychain didn't accept it. Try again." }
+                }
+                .buttonStyle(CueButton())
+                if saved {
+                    Button("Remove") { SavedLogin.freeshow.clear(); saved = false; note = "Removed." }.buttonStyle(CueButton(kind: .danger))
+                }
+                if let note { Text(note).font(.sans(12)).foregroundStyle(T.inkMuted) }
+            }
+            row("Stream only") {
+                VStack(alignment: .leading, spacing: 6) {
+                    Toggle("Play bumpers on the stream output only, not the projector", isOn: Binding(
+                        get: { fs.streamOnly }, set: { v in store.update { $0.freeshow.streamOnly = v } }))
+                        .toggleStyle(.checkbox).font(.sans(13))
+                    if fs.streamOnly {
+                        Text("While a bumper starts, the outputs below are locked in FreeShow so the video doesn't reach them, and the stream output's style is lifted so the video shows instead of green. Once it's running, the stream output is locked on it and the outputs below are free again, so slides can change on the projector. Everything is put back when it ends.")
+                            .font(.sans(12)).foregroundStyle(T.inkSubtle).fixedSize(horizontal: false, vertical: true).frame(maxWidth: 520, alignment: .leading)
+                        HStack(spacing: T.s2) {
+                            Text("Stream output").font(.sans(12)).foregroundStyle(T.inkMuted).frame(width: 110, alignment: .leading)
+                            TextField("Live Stream", text: Binding(get: { fs.streamOutput }, set: { v in store.update { $0.freeshow.streamOutput = v } }))
+                                .textFieldStyle(CueFieldStyle()).frame(width: 160)
+                            Text("its style id").font(.sans(12)).foregroundStyle(T.inkMuted)
+                            TextField("put back after", text: Binding(get: { fs.streamStyle }, set: { v in store.update { $0.freeshow.streamStyle = v.trimmingCharacters(in: .whitespaces) } }))
+                                .textFieldStyle(CueFieldStyle()).frame(width: 130)
+                        }
+                        HStack(spacing: T.s2) {
+                            Text("Keep it off").font(.sans(12)).foregroundStyle(T.inkMuted).frame(width: 110, alignment: .leading)
+                            TextField("output ids, such as default", text: Binding(
+                                get: { fs.lockOutputs.joined(separator: ", ") },
+                                set: { v in store.update { $0.freeshow.lockOutputs = v.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } } }))
+                                .textFieldStyle(CueFieldStyle()).frame(width: 300)
+                        }
+                        if LocalFreeShow.outputs() != nil {
+                            Button("Fill in from FreeShow on this Mac") { fillFromLocal() }.buttonStyle(CueButton())
+                                .help("Reads FreeShow's outputs on this Mac: the stream output is the one sending NDI; the others are kept off.")
+                        }
+                        if let fillNote { Text(fillNote).font(.sans(12)).foregroundStyle(T.inkMuted).fixedSize(horizontal: false, vertical: true) }
+                    }
+                }
+            }
+            row("Bumpers") {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(fs.bumpers.enumerated()), id: \.element.id) { i, b in
+                        HStack(spacing: T.s2) {
+                            Text(b.name).font(.sans(13, .semibold)).frame(width: 140, alignment: .leading).lineLimit(1)
+                            Text(b.path).font(.system(size: 11, design: .monospaced)).foregroundStyle(T.inkMuted).lineLimit(1).truncationMode(.middle)
+                                .frame(maxWidth: 320, alignment: .leading)
+                            Toggle("Loop", isOn: Binding(get: { b.loop }, set: { v in store.update { $0.freeshow.bumpers[i].loop = v } }))
+                                .toggleStyle(.checkbox).font(.sans(12))
+                                .help("Play \(b.name) over and over until its button is pressed again (or another bumper is), instead of once")
+                            Toggle("Video sound only", isOn: Binding(get: { b.fadeSound }, set: { v in store.update { $0.freeshow.bumpers[i].fadeSound = v } }))
+                                .toggleStyle(.checkbox).font(.sans(12))
+                                .help("While \(b.name) plays, fade the other sound (mics, sound board) down so only the video is heard, and back up when it ends")
+                            Button { store.update { $0.freeshow.bumpers.remove(at: i) } } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless).foregroundStyle(T.danger).help("Remove \(b.name)")
+                        }
+                    }
+                    HStack(spacing: T.s2) {
+                        TextField("Name, such as Welcome", text: $newName).textFieldStyle(CueFieldStyle()).frame(width: 140)
+                        TextField("Path on the FreeShow computer, such as C:\\Videos\\welcome.mp4", text: $newPath).textFieldStyle(CueFieldStyle()).frame(width: 320)
+                            .onSubmit(add)
+                        Button("Add") { add() }.buttonStyle(CueButton())
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 760, alignment: .leading)
+    }
+
+    private func row<C: View>(_ label: String, @ViewBuilder _ content: () -> C) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: T.s3) {
+            Text(label).font(.sans(12, .semibold)).foregroundStyle(T.inkMuted).frame(width: 130, alignment: .leading)
+            content()
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func saveAddress() {
+        let h = host.trimmingCharacters(in: .whitespaces)
+        let p = Int(port.trimmingCharacters(in: .whitespaces)) ?? 5506
+        port = String(p)
+        store.update { $0.freeshow.host = h; $0.freeshow.port = p }
+    }
+
+    private func add() {
+        let n = newName.trimmingCharacters(in: .whitespaces), p = newPath.trimmingCharacters(in: .whitespaces)
+        guard !n.isEmpty, !p.isEmpty else { return }
+        store.update { $0.freeshow.bumpers.append(Bumper(name: n, path: p)) }
+        newName = ""; newPath = ""
+    }
+
+    /// Asks FreeShow something harmless, to show whether it answers.
+    private func test() {
+        saveAddress()
+        guard let c = BumperPlayer.shared.client else { testing = "Add the address first."; return }
+        testing = "Asking FreeShow…"
+        Task { @MainActor in
+            do { _ = try await c.send("get_cleared"); testing = "FreeShow answered." }
+            catch { testing = (error as? FreeShowError)?.description ?? "\(error)" }
+        }
     }
 }
 
@@ -564,6 +835,7 @@ enum StatusReport {
     static func switcherRows(_ b: Booth) -> [(String, String)] {
         let s = b.atem.state
         let link: String = {
+            if b.atem.simulated { return "Offline mode (pretend switcher)" }
             switch b.atem.link {
             case .online: return "Online"
             case .connecting: return "Connecting"
