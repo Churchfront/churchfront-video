@@ -67,8 +67,12 @@ final class RTSPTests: XCTestCase {
     }
 
     private func packet(seq: UInt16, ts: UInt32, marker: Bool, _ payload: [UInt8]) -> [UInt8] {
-        [0x80, (marker ? 0x80 : 0) | 96, UInt8(seq >> 8), UInt8(seq & 0xff),
-         UInt8(ts >> 24), UInt8(ts >> 16 & 0xff), UInt8(ts >> 8 & 0xff), UInt8(ts & 0xff), 0, 0, 0, 1] + payload
+        // Built in steps: as one expression it's too much for the type checker on CI.
+        let flags: UInt8 = (marker ? 0x80 : 0) | 96
+        var p: [UInt8] = [0x80, flags, UInt8(seq >> 8), UInt8(seq & 0xff)]
+        p += [UInt8(ts >> 24), UInt8((ts >> 16) & 0xff), UInt8((ts >> 8) & 0xff), UInt8(ts & 0xff)]
+        p += [0, 0, 0, 1]  // SSRC
+        return p + payload
     }
 
     private func run(_ d: RTPDepacketizer, _ packets: [[UInt8]]) -> [AccessUnit] {
