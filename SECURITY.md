@@ -21,8 +21,8 @@ release notes if you'd like.
   stored in `~/Library/Application Support/CueVideo/control-token`, readable only by the signed-in
   user.
 - **Outbound only to your gear.** The app connects out to the ATEM switcher, the PTZ cameras
-  (Canon HTTP, VISCA over IP) and NDI sources on the local network. It never accepts connections
-  from them.
+  (Canon HTTP, VISCA over IP, RTSP pictures) and NDI sources on the local network. It never
+  accepts connections from them.
 - **Camera admin login in the Keychain.** The optional Canon admin login is kept in the macOS
   Keychain, never in the app's settings file. Canon's control protocol is plain HTTP, so keep the
   cameras on a production network or VLAN that guests can't join.
