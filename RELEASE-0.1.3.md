@@ -52,7 +52,7 @@ Cam 2's main stream is set to 720p60 while Cams 3 and 4 send 1080p30. That's wor
 - All six streams open at once in the release build: every one decoded in hardware, first picture within about a second, 26% of one processor core in total.
 - Pulled cable (simulated with a relay that goes silent): Offline, "No video for 5 seconds", retried with backoff, then Live again on its own. The other camera kept running.
 - The OBSBOT's H.264 lets the decoder hold pictures back for reordering. The first build lost those and showed it at 1 to 3 fps. Fixed: every picture the decoder hands back is kept, and while a stream never reorders (no B-frames, as on all four cameras) each picture is asked for straight away, so no frames of delay are added. All eight streams at once (four mains, three subs, the OBSBOT's H.265): 30 fps each (60 on Cam 2's main), 2 to 5 ms to decode, 22% of one core.
-- 48 unit tests pass, including 11 new ones for the RTSP parts (SDP, RTP reassembly, lost packets, Digest login, old config files).
+- 58 unit tests pass, including 15 for the RTSP parts (SDP, RTP reassembly, lost packets, size limits, Digest login, logins kept out of addresses, old config files).
 - `CUEVIDEO_RTSPTEST=url,url` runs the stream check headlessly. It only watches video, so it's safe during a service.
 
 ## Still to test on site
