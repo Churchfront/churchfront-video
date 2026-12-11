@@ -332,11 +332,12 @@ final class ConfigStore: ObservableObject {
     private func poll() {
         let mod = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
         guard mod != lastModified else { return }
-        if let c = read(), c != config {
-            config = c
-            if loginsMoved { write() }
-            apply()
-        }
+        guard let c = read() else { return }
+        let changed = c != config
+        if changed { config = c }
+        // Even when nothing else changed, a login just moved to the Keychain must leave the file.
+        if loginsMoved { write() }
+        if changed { apply() }
     }
 
     private func read() -> CueConfig? {
