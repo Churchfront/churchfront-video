@@ -400,6 +400,8 @@ final class RTSPSession {
                 let head = String(decoding: inbox[readAt..<headEnd], as: UTF8.self)
                 let reply = RTSPReply(head)
                 let bodyStart = headEnd + 4
+                // Replies carry a short SDP at most: don't wait on, or keep, a body bigger than that.
+                guard reply.contentLength <= RTSPReply.maxBody else { fail("The camera sent a reply that couldn't be read"); return }
                 guard inbox.count - bodyStart >= reply.contentLength else { break }
                 let body = String(decoding: inbox[bodyStart..<(bodyStart + reply.contentLength)], as: UTF8.self)
                 readAt = bodyStart + reply.contentLength
@@ -573,6 +575,8 @@ struct RTSPReply {
     }
 
     var contentLength: Int { max(0, Int(header("content-length")) ?? 0) }
+    /// The biggest body a reply may have. An SDP is a few hundred bytes.
+    static let maxBody = 64 << 10
     func header(_ name: String) -> String { headers[name] ?? "" }
 }
 
@@ -697,10 +701,15 @@ final class RTPDepacketizer {
     private var timestamp: UInt32?
     private var lastSeq: UInt16?
     private var broken = false
+    /// Bytes held for the picture being built, so a stream that never ends one can't grow without limit.
+    private var held = 0
+    /// The most one picture may hold. A 4K keyframe is a few MB; past this the picture is dropped.
+    let maxPictureBytes: Int
 
-    init(codec: VideoCodec, payloadType: UInt8) {
+    init(codec: VideoCodec, payloadType: UInt8, maxPictureBytes: Int = 16 << 20) {
         self.codec = codec
         self.payloadType = payloadType
+        self.maxPictureBytes = maxPictureBytes
     }
 
     func push(_ p: UnsafeBufferPointer<UInt8>, _ emit: (AccessUnit) -> Void) {
@@ -729,6 +738,14 @@ final class RTPDepacketizer {
 
         let payload = UnsafeBufferPointer(rebasing: p[start..<end])
         if codec == .h264 { h264(payload) } else { h265(payload) }
+        held += payload.count
+        if held > maxPictureBytes {
+            // Too big to be a real picture: let it go, and skip the rest of it.
+            fragment = nil
+            nals.removeAll()
+            held = 0
+            broken = true
+        }
         if marker { finish(emit) }
     }
 
@@ -736,6 +753,7 @@ final class RTPDepacketizer {
         fragment = nil
         if !nals.isEmpty, !broken { emit(AccessUnit(nals: nals, timestamp: timestamp ?? 0)) }
         nals.removeAll(keepingCapacity: true)
+        held = 0
         broken = false
     }
 

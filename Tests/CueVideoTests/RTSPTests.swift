@@ -124,6 +124,24 @@ final class RTSPTests: XCTestCase {
         XCTAssertEqual(units.map(\.nals), [[[19 << 1, 1, 0xA, 0xB]]])
     }
 
+    func testOversizedPictureIsDropped() {
+        let d = RTPDepacketizer(codec: .h264, payloadType: 96, maxPictureBytes: 8)
+        let units = run(d, [
+            // An FU-A that never stops growing past the limit
+            packet(seq: 1, ts: 100, marker: false, [0x7C, 0x85, 1, 2, 3]),
+            packet(seq: 2, ts: 100, marker: false, [0x7C, 0x05, 4, 5, 6]),
+            packet(seq: 3, ts: 100, marker: true, [0x7C, 0x45, 7]),
+            // The next picture still comes through
+            packet(seq: 4, ts: 3100, marker: true, [0x41, 9]),
+        ])
+        XCTAssertEqual(units.map(\.nals), [[[0x41, 9]]])
+    }
+
+    func testReplyBodyLimit() {
+        XCTAssertEqual(RTSPReply("RTSP/1.0 200 OK\r\nContent-Length: 99999999").contentLength, 99_999_999)
+        XCTAssertGreaterThan(RTSPReply.maxBody, 4 << 10)  // room for any real SDP
+    }
+
     func testOtherPayloadTypesIgnored() {
         let d = RTPDepacketizer(codec: .h264, payloadType: 96)
         var p = packet(seq: 1, ts: 1, marker: true, [0x41, 1])
