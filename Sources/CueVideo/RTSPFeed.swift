@@ -5,6 +5,7 @@ import CoreVideo
 import VideoToolbox
 import CryptoKit
 import Combine
+import CueATEM
 
 // Live pictures from cameras over RTSP (PTZOptics, OBSBOT and most IP cameras), with no
 // license and nothing to install. Churchfront Video speaks RTSP itself, asks for the video
@@ -52,6 +53,15 @@ final class RTSPFeed: ObservableObject, @unchecked Sendable {
     let url: String
     var live: Bool { status.isLive }
 
+    /// The camera whose stream login (in the Keychain) this stream uses, if any. Set on the
+    /// main thread by the hub, read on `queue`.
+    var camera: UUID? {
+        get { cameraLock.lock(); defer { cameraLock.unlock() }; return _camera }
+        set { cameraLock.lock(); _camera = newValue; cameraLock.unlock() }
+    }
+    private let cameraLock = NSLock()
+    private var _camera: UUID?
+
     private let queue: DispatchQueue
     private let frameLock = NSLock()
     private var latestFrame: CVPixelBuffer?
@@ -67,10 +77,28 @@ final class RTSPFeed: ObservableObject, @unchecked Sendable {
     private var fpsSince = Date()
     private var shownFPS = 0
     private var shownSize = (0, 0)  // (0, 0) until this connection's first picture
+    /// The login, read from the Keychain once rather than on every reconnect.
+    private var login: CameraLogin.Credential?
+    private var loginRead = false
 
-    init(url: String) {
+    init(url: String, camera: UUID? = nil) {
         self.url = url
         queue = DispatchQueue(label: "cuevideo.rtsp", qos: .userInitiated)
+        self.camera = camera
+    }
+
+    /// The camera's login was saved or removed: read it again, and reconnect if running.
+    func loginChanged() {
+        queue.async {
+            self.loginRead = false
+            self.login = nil
+            guard self.running else { return }
+            self.retry?.cancel(); self.retry = nil
+            self.session?.close(teardown: true); self.session = nil
+            self.backoff = 2
+            self.publish(.connecting)
+            self.open()
+        }
     }
 
     func start() {
@@ -136,7 +164,12 @@ final class RTSPFeed: ObservableObject, @unchecked Sendable {
 
     private func open() {
         guard running else { return }
-        let s = RTSPSession(url: url, queue: queue)
+        if !loginRead, let camera {
+            // Only open the Keychain item when there is one, so macOS never asks for nothing.
+            login = StreamLogin.isSaved(camera) ? StreamLogin.load(camera) : nil
+            loginRead = true
+        }
+        let s = RTSPSession(url: url, login: login, queue: queue)
         s.onFrame = { [weak self, weak s] pb, took in
             guard let self, let s, s === self.session else { return }
             self.frame(pb, took)
@@ -196,21 +229,34 @@ final class RTSPFeed: ObservableObject, @unchecked Sendable {
 }
 
 /// One RTSP stream per address, shared by everything showing it, running only while shown.
+/// `camera` says whose stream login to use; the address itself never carries one.
 final class RTSPFeedHub {
     static let shared = RTSPFeedHub()
     private var feeds: [String: RTSPFeed] = [:]
     private var users: [String: Int] = [:]
+    private var watcher: NSObjectProtocol?
 
-    func feed(_ url: String) -> RTSPFeed {
-        if let f = feeds[url] { return f }
-        let f = RTSPFeed(url: url)
+    init() {
+        watcher = NotificationCenter.default.addObserver(forName: StreamLogin.changed, object: nil, queue: .main) { [weak self] n in
+            guard let self, let camera = n.object as? UUID else { return }
+            for f in self.feeds.values where f.camera == camera { f.loginChanged() }
+        }
+    }
+
+    func feed(_ url: String, camera: UUID? = nil) -> RTSPFeed {
+        if let f = feeds[url] {
+            if let camera, f.camera != camera { f.camera = camera; f.loginChanged() }
+            return f
+        }
+        let f = RTSPFeed(url: url, camera: camera)
         feeds[url] = f
         return f
     }
 
-    func retain(_ url: String) {
+    func retain(_ url: String, camera: UUID? = nil) {
         users[url, default: 0] += 1
-        if users[url] == 1 { feed(url).start() }
+        let f = feed(url, camera: camera)
+        if users[url] == 1 { f.start() }
     }
 
     func release(_ url: String) {
@@ -247,6 +293,8 @@ final class RTSPSession {
     private var pending: (method: String, uri: String, extra: String)?
     private var triedAuth = false
     private var auth: RTSPAuth?
+    /// From the Keychain, or (for CUEVIDEO_RTSPTEST addresses only) from the address itself.
+    private let login: (user: String, password: String)?
     private var serverMethods: Set<String> = []
     private var sessionID: String?
     private var keepAliveEvery = 25.0
@@ -263,9 +311,17 @@ final class RTSPSession {
     private var playingSince: Date?
     private var gotPicture = false
 
-    init(url: String, queue: DispatchQueue) {
+    init(url: String, login: CameraLogin.Credential? = nil, queue: DispatchQueue) {
         self.queue = queue
-        target = RTSPTarget(url)
+        let target = RTSPTarget(url)
+        self.target = target
+        if let login {
+            self.login = (login.user, login.password)
+        } else if let user = target?.user {
+            self.login = (user, target?.password ?? "")
+        } else {
+            self.login = nil
+        }
     }
 
     func start() {
@@ -435,8 +491,8 @@ final class RTSPSession {
         if step == .playing { return }  // keep-alive replies
         if reply.code == 401, !triedAuth, let pending {
             triedAuth = true
-            guard target.user != nil else { fail("The camera wants a username and password. Add them to the address: rtsp://user:password@\(target.host)/…"); return }
-            guard let a = RTSPAuth(reply.header("www-authenticate"), user: target.user ?? "", password: target.password ?? "") else {
+            guard let login else { fail("The camera wants a username and password. Add its stream login in Setup, Cameras, under its picture"); return }
+            guard let a = RTSPAuth(reply.header("www-authenticate"), user: login.user, password: login.password) else {
                 fail("The camera asked for a login this app can't send"); return
             }
             auth = a

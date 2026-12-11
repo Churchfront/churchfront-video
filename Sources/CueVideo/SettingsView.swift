@@ -449,6 +449,7 @@ struct CameraPictureRow: View {
             if current == .rtsp {
                 RTSPAddressField(title: "Main", stream: .main, camera: $camera)
                 RTSPAddressField(title: "Sub", stream: .sub, camera: $camera)
+                StreamLoginRow(camera: camera.id)
             }
         }
     }
@@ -479,21 +480,73 @@ struct RTSPAddressField: View {
             if (stream == .main ? camera.rtspMain : camera.rtspSub) != nil {
                 Button("Use default") { set(nil); text = camera.defaultRTSP(stream) }.buttonStyle(.borderless).font(.sans(11))
             }
-            RTSPStateText(url: camera.rtspURL(stream))
+            RTSPStateText(url: camera.rtspURL(stream), camera: camera.id)
         }
         .onAppear { text = camera.rtspURL(stream) }
         .onChange(of: camera.host) { _, _ in if !editing { text = camera.rtspURL(stream) } }
     }
 
-    /// Saved when the field is left or Return is pressed, so the stream isn't reopened on every keystroke.
+    /// Saved when the field is left or Return is pressed, so the stream isn't reopened on every
+    /// keystroke. A login typed into the address (rtsp://user:password@…) goes to the Keychain
+    /// as this camera's stream login, and the address is kept without it.
     private func save() {
-        let t = text.trimmingCharacters(in: .whitespaces)
+        let parts = RTSPAddress.split(text)
+        if let user = parts.user, !StreamLogin.save(camera.id, user: user, password: parts.password ?? "") {
+            // The Keychain refused: keep the old address rather than save one with a login in it.
+            text = camera.rtspURL(stream)
+            return
+        }
+        let t = parts.address
         set(t.isEmpty || t == camera.defaultRTSP(stream) ? nil : t)
-        if t.isEmpty { text = camera.defaultRTSP(stream) }
+        text = t.isEmpty ? camera.defaultRTSP(stream) : t
     }
 
     private func set(_ v: String?) {
         if stream == .main { camera.rtspMain = v } else { camera.rtspSub = v }
+    }
+}
+
+/// A camera's stream login, typed here by a person and kept in this Mac's Keychain, never in
+/// the config file. Only for cameras whose stream asks for one.
+struct StreamLoginRow: View {
+    let camera: UUID
+    @State private var user = ""
+    @State private var password = ""
+    @State private var saved = false
+    @State private var note: String?
+
+    var body: some View {
+        HStack(spacing: T.s2) {
+            Text("Login").font(.sans(12)).foregroundStyle(T.inkSubtle).frame(width: 52, alignment: .trailing)
+            TextField("User name", text: $user).textFieldStyle(CueFieldStyle()).frame(width: 140)
+            SecureField(saved ? "Saved (type to replace)" : "Password", text: $password).textFieldStyle(CueFieldStyle()).frame(width: 170)
+            Button("Save") {
+                let u = user.trimmingCharacters(in: .whitespaces)
+                guard !u.isEmpty else { note = "Enter the user name."; return }
+                if StreamLogin.save(camera, user: u, password: password) {
+                    password = ""; saved = true; note = "Saved in the Keychain."
+                } else {
+                    note = "The Keychain didn't accept it. Try again."
+                }
+            }
+            .buttonStyle(CueButton(kind: .primary))
+            if saved {
+                Button("Remove") { StreamLogin.clear(camera); saved = false; user = ""; password = ""; note = "Removed." }
+                    .buttonStyle(CueButton(kind: .danger))
+            }
+            Text(note ?? "Only if the camera's stream asks for one").font(.sans(11)).foregroundStyle(T.inkSubtle)
+        }
+        .help("Kept in this Mac's Keychain, never in the config file, and Claude can't read it. Most cameras' streams don't need one.")
+        .onAppear(perform: refresh)
+        .onReceive(NotificationCenter.default.publisher(for: StreamLogin.changed)) { n in
+            if n.object as? UUID == camera { refresh() }
+        }
+    }
+
+    /// Asks only whether a login is saved, never for the password, so macOS doesn't ask for the Mac's.
+    private func refresh() {
+        saved = StreamLogin.isSaved(camera)
+        user = StreamLogin.savedUser(camera) ?? (saved ? user : "")
     }
 }
 
@@ -502,9 +555,9 @@ struct RTSPStateText: View {
     let url: String
     @ObservedObject private var feed: RTSPFeed
 
-    init(url: String) {
+    init(url: String, camera: UUID) {
         self.url = url
-        feed = RTSPFeedHub.shared.feed(url)
+        feed = RTSPFeedHub.shared.feed(url, camera: camera)
     }
 
     var body: some View {
@@ -732,7 +785,7 @@ enum StatusReport {
         let input = c.atemInput.map { "\(s.inputs[$0]?.long ?? "input \($0)") (input \($0))" } ?? "not set"
         let picture: String = {
             func rtsp(_ role: PictureRole) -> String? {
-                guard case .rtsp(let u)? = CameraPicture.of(c, b.store, role: role) else { return nil }
+                guard case .rtsp(let u, _)? = CameraPicture.of(c, b.store, role: role) else { return nil }
                 let state = RTSPFeedHub.shared.status(u).map { $0.text } ?? "not on screen now"
                 let detail = RTSPFeedHub.shared.detail(u)
                 return "\(role == .tile ? "tiles" : "monitors") \(u): \(state)\(detail.isEmpty || RTSPFeedHub.shared.status(u) == nil ? "" : ", \(detail)")"

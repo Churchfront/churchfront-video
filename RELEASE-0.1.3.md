@@ -12,6 +12,8 @@ Churchfront Video can now show a camera's live picture over RTSP. That's the way
 - **Status on every tile.** Connecting, Live (size and frame rate, such as "640×360 · 30 fps"), or Offline with the last error. Status (Engineer, ⌘2) and Claude's `get_status` show each stream's address, state and decoder.
 - **Saved with the camera.** The settings live in each camera's entry in `config.json` (`video`, `rtspMain`, `rtspSub`, `rtspTiles`, `rtspMonitors`), next to its VISCA settings. Claude's `update_config` knows the fields.
 - **Kept apart from control.** Each stream runs on its own thread, away from the main thread, the ATEM connection and VISCA.
+- **Stream logins in the Keychain.** For a camera whose stream asks for a login, Setup has a Login row under its picture. The login is kept in this Mac's Keychain, one per camera, never in `config.json`, and Claude can't read it (`get_status` only says whether one is saved). A login typed into a stream address (`rtsp://user:password@…`), in Setup or in the file by hand, is moved to the Keychain and taken out of the address. Claude's `update_config` refuses an address with a login in it.
+- **Size limits on what cameras send.** A reply over 64 KB fails the stream, and a picture over 16 MB is dropped, so a misbehaving device can't make the app hold memory without limit.
 
 ## Camera control and tracking (VISCA)
 

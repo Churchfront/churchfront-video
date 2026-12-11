@@ -17,7 +17,9 @@ enum PictureRole { case tile, monitor }
 enum CameraPicture {
     case canon(PTZCamera)
     case ndi(String)
-    case rtsp(String)
+    /// The stream's address (never with a login in it) and the camera, whose stream login,
+    /// if it has one, comes from the Keychain.
+    case rtsp(String, camera: UUID)
 
     static func of(_ c: PTZCamera, _ store: ConfigStore = Booth.shared.store, role: PictureRole = .tile) -> CameraPicture? {
         switch c.video {
@@ -34,7 +36,7 @@ enum CameraPicture {
         case .rtsp?:
             let stream = role == .monitor ? (c.rtspMonitors ?? .main) : (c.rtspTiles ?? .sub)
             let url = c.rtspURL(stream)
-            return c.host.isEmpty && (stream == .main ? c.rtspMain : c.rtspSub) == nil ? nil : .rtsp(url)
+            return c.host.isEmpty && (stream == .main ? c.rtspMain : c.rtspSub) == nil ? nil : .rtsp(url, camera: c.id)
         }
     }
 
@@ -53,7 +55,7 @@ enum CameraPicture {
         switch self {
         case .canon(let c): return CanonFeedHub.shared.feed(for: c).$image.compactMap { $0 }.eraseToAnyPublisher()
         case .ndi(let n): return NDIFeedHub.shared.feed(n).$image.compactMap { $0 }.eraseToAnyPublisher()
-        case .rtsp(let u): return RTSPFeedHub.shared.feed(u).images
+        case .rtsp(let u, let id): return RTSPFeedHub.shared.feed(u, camera: id).images
         }
     }
 
@@ -62,7 +64,7 @@ enum CameraPicture {
         switch self {
         case .canon(let c): let f = CanonFeedHub.shared.feed(for: c); return f.live ? f.image : nil
         case .ndi(let n): let f = NDIFeedHub.shared.feed(n); return f.live ? f.image : nil
-        case .rtsp(let u): return RTSPFeedHub.shared.feed(u).liveImage
+        case .rtsp(let u, let id): return RTSPFeedHub.shared.feed(u, camera: id).liveImage
         }
     }
 
@@ -71,7 +73,7 @@ enum CameraPicture {
         switch self {
         case .canon(let c): CanonFeedHub.shared.retain(c)
         case .ndi(let n): NDIFeedHub.shared.retain(n)
-        case .rtsp(let u): RTSPFeedHub.shared.retain(u)
+        case .rtsp(let u, let id): RTSPFeedHub.shared.retain(u, camera: id)
         }
     }
 
@@ -79,7 +81,7 @@ enum CameraPicture {
         switch self {
         case .canon(let c): CanonFeedHub.shared.release(c)
         case .ndi(let n): NDIFeedHub.shared.release(n)
-        case .rtsp(let u): RTSPFeedHub.shared.release(u)
+        case .rtsp(let u, _): RTSPFeedHub.shared.release(u)
         }
     }
 }
@@ -105,7 +107,7 @@ struct CameraVideo: View {
         switch CameraPicture.of(camera, store, role: role) {
         case .canon: CanonCameraVideo(camera: camera, onPick: onPick)
         case .ndi(let n): NDICameraVideo(camera: camera, source: n, onPick: onPick).id(n)
-        case .rtsp(let u): RTSPCameraVideo(camera: camera, url: u, compact: role == .tile, onPick: onPick).id(u)
+        case .rtsp(let u, _): RTSPCameraVideo(camera: camera, url: u, compact: role == .tile, onPick: onPick).id(u)
         case nil: Color.black
         }
     }
@@ -167,7 +169,7 @@ private struct RTSPCameraVideo: View {
         self.url = url
         self.compact = compact
         self.onPick = onPick
-        feed = RTSPFeedHub.shared.feed(url)
+        feed = RTSPFeedHub.shared.feed(url, camera: camera.id)
     }
 
     var body: some View {
@@ -175,7 +177,7 @@ private struct RTSPCameraVideo: View {
                        status: feed.status, compact: compact, onPick: onPick) {
             RTSPVideo(feed: feed)
         }
-        .onAppear { RTSPFeedHub.shared.retain(url) }
+        .onAppear { RTSPFeedHub.shared.retain(url, camera: camera.id) }
         .onDisappear { RTSPFeedHub.shared.release(url) }
     }
 }

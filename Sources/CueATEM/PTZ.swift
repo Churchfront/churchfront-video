@@ -72,7 +72,8 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
     /// With `video` ndi: the NDI source to show. Left out: the one set for its switcher input.
     public var ndi: String?
     /// With `video` rtsp: the main and sub stream addresses. Left out: rtsp://host:554/1 and /2
-    /// (PTZOptics). A login goes in the address: rtsp://user:password@host:554/1.
+    /// (PTZOptics). Never with a login in them: a camera's stream login is kept in the
+    /// Keychain (StreamLogin), and one typed into an address is moved there.
     public var rtspMain: String?
     public var rtspSub: String?
     /// Which stream the small tiles use (sub when left out) and which the Next and Live
@@ -111,10 +112,31 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
         "rtsp://\(host):554/\(stream == .main ? 1 : 2)"
     }
 
-    /// The RTSP address for a stream: the one typed in, or the default.
+    /// The RTSP address for a stream: the one typed in, or the default. Never with a login in it.
     public func rtspURL(_ stream: RTSPStream) -> String {
-        let typed = (stream == .main ? rtspMain : rtspSub)?.trimmingCharacters(in: .whitespaces) ?? ""
+        let typed = RTSPAddress.split((stream == .main ? rtspMain : rtspSub) ?? "").address
         return typed.isEmpty ? defaultRTSP(stream) : typed
+    }
+
+    /// Whether either stream address still has a login in it (rtsp://user:password@host/…).
+    public var rtspAddressHasLogin: Bool {
+        [rtspMain, rtspSub].contains { $0.map { RTSPAddress.split($0).user != nil } ?? false }
+    }
+}
+
+/// RTSP addresses as cameras print them, which can carry a login (rtsp://user:password@host/…).
+/// The app keeps the login in the Keychain instead (StreamLogin), so it never sits in the
+/// config file or reaches Claude.
+public enum RTSPAddress {
+    /// The address with any login taken out, and the login that was in it (user nil when
+    /// there was none). The address is trimmed; anything that isn't a URL comes back as it was.
+    public static func split(_ text: String) -> (address: String, user: String?, password: String?) {
+        let t = text.trimmingCharacters(in: .whitespaces)
+        guard var c = URLComponents(string: t), c.user != nil || c.password != nil else { return (t, nil, nil) }
+        let user = c.user ?? "", password = c.password ?? ""
+        c.user = nil
+        c.password = nil
+        return (c.string ?? t, user, password)
     }
 }
 

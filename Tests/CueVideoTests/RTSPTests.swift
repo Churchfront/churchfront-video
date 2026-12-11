@@ -173,6 +173,30 @@ final class RTSPTests: XCTestCase {
         XCTAssertEqual(back.port, 5678)
     }
 
+    func testLoginsComeOutOfAddresses() throws {
+        let a = RTSPAddress.split(" rtsp://admin:p%40ss@192.168.2.153:554/live?ch=1 ")
+        XCTAssertEqual(a.address, "rtsp://192.168.2.153:554/live?ch=1")
+        XCTAssertEqual(a.user, "admin")
+        XCTAssertEqual(a.password, "p@ss")
+        let plain = RTSPAddress.split("rtsp://192.168.2.154:554/1")
+        XCTAssertEqual(plain.address, "rtsp://192.168.2.154:554/1")
+        XCTAssertNil(plain.user)
+        XCTAssertNil(plain.password)
+        let userOnly = RTSPAddress.split("rtsp://viewer@cam/1")
+        XCTAssertEqual(userOnly.address, "rtsp://cam/1")
+        XCTAssertEqual(userOnly.user, "viewer")
+        XCTAssertEqual(RTSPAddress.split("not an address").address, "not an address")
+
+        // A camera written by hand (or by an older version) with a login in its address: the
+        // address in use never has it, and the camera says so, so it can be moved to the Keychain.
+        var c = try JSONDecoder().decode(PTZCamera.self, from: Data(#"{"host":"192.168.2.153","rtspMain":"rtsp://u:p@192.168.2.153/1"}"#.utf8))
+        XCTAssertTrue(c.rtspAddressHasLogin)
+        XCTAssertEqual(c.rtspURL(.main), "rtsp://192.168.2.153/1")
+        XCTAssertEqual(c.rtspURL(.sub), "rtsp://192.168.2.153:554/2")
+        c.rtspMain = RTSPAddress.split(c.rtspMain ?? "").address
+        XCTAssertFalse(c.rtspAddressHasLogin)
+    }
+
     func testStatusText() {
         XCTAssertEqual(RTSPStatus.live(width: 640, height: 360, fps: 30).text, "Live, 640×360 · 30 fps")
         XCTAssertEqual(RTSPStatus.live(width: 640, height: 360, fps: 0).liveText, "640×360")

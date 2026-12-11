@@ -224,6 +224,7 @@ final class ConfigStore: ObservableObject {
         self.booth = booth
         if let c = read() {
             config = c
+            if loginsMoved { write() }
         } else if fileError == nil {
             config = migrated(booth)
             write()
@@ -333,6 +334,7 @@ final class ConfigStore: ObservableObject {
         guard mod != lastModified else { return }
         if let c = read(), c != config {
             config = c
+            if loginsMoved { write() }
             apply()
         }
     }
@@ -341,11 +343,13 @@ final class ConfigStore: ObservableObject {
         lastModified = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
         guard let data = try? Data(contentsOf: url) else { return nil }
         do {
-            let c = try JSONDecoder().decode(CueConfig.self, from: data)
+            var c = try JSONDecoder().decode(CueConfig.self, from: data)
             fileError = nil
             unreadable = false
             loadedAt = Date()
-            keepLastGood(c, data)
+            loginsMoved = !readOnly && Self.moveStreamLogins(&c)
+            // The last good copy never keeps a login that was just moved to the Keychain.
+            keepLastGood(c, loginsMoved ? (try? JSONEncoder().encode(c)) ?? data : data)
             return c
         } catch {
             fileError = Self.explain(error)
@@ -380,6 +384,29 @@ final class ConfigStore: ObservableObject {
         } catch {
             fileError = "Couldn't save the setup: \(error.localizedDescription)"
         }
+    }
+
+    /// Set by read() when it moved stream logins out of the file, so the file is written again without them.
+    private var loginsMoved = false
+
+    /// Moves any login typed into a camera's stream address (rtsp://user:password@host/…, by hand
+    /// or by an earlier version) into the Keychain, and takes it out of the address. A login
+    /// already saved for that camera wins. If the Keychain refuses, the address is left alone,
+    /// so nothing is lost. Returns whether anything changed.
+    static func moveStreamLogins(_ c: inout CueConfig) -> Bool {
+        var changed = false
+        for i in c.cameras.indices where c.cameras[i].rtspAddressHasLogin {
+            let id = c.cameras[i].id
+            for main in [true, false] {
+                guard let addr = main ? c.cameras[i].rtspMain : c.cameras[i].rtspSub else { continue }
+                let parts = RTSPAddress.split(addr)
+                guard let user = parts.user else { continue }
+                guard StreamLogin.isSaved(id) || StreamLogin.save(id, user: user, password: parts.password ?? "") else { continue }
+                if main { c.cameras[i].rtspMain = parts.address } else { c.cameras[i].rtspSub = parts.address }
+                changed = true
+            }
+        }
+        return changed
     }
 
     /// Remembers a setup that loaded or saved cleanly (never an empty one, and never during self-tests).

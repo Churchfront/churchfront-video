@@ -41,7 +41,7 @@ enum ControlTools {
         // Status and setup
         tool("get_status", "Everything Churchfront Video knows right now: switcher connection, what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
         tool("get_config", "The setup as saved in Churchfront Video's config file (JSON): switcher address, volunteer M/E, source row, key buttons, cameras and their saved shots."),
-        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. Each camera takes video (where its live picture comes from: off, canon, ndi or rtsp; RTSP needs no license and suits PTZOptics, OBSBOT and most IP cameras), ndi (with video ndi), rtspMain and rtspSub (with video rtsp; left out they are rtsp://host:554/1 and /2, the PTZOptics paths; a login goes in the address as rtsp://user:password@host/...), rtspTiles (sub by default) and rtspMonitors (main by default). pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
+        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. Each camera takes video (where its live picture comes from: off, canon, ndi or rtsp; RTSP needs no license and suits PTZOptics, OBSBOT and most IP cameras), ndi (with video ndi), rtspMain and rtspSub (with video rtsp; left out they are rtsp://host:554/1 and /2, the PTZOptics paths; never with a login in them: a camera whose stream needs one gets it from a person in Setup, Cameras, kept in the Keychain), rtspTiles (sub by default) and rtspMonitors (main by default). pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
              ["config": ["type": "object", "description": "Fields to replace, in the config file's format."]], required: ["config"]),
         tool("show_window", "Show a view of Churchfront Video's window on screen: operator (the booth screen, also called main), or a page of the Engineer view: scan (stage scan), routing, switcher (the full switcher), setup or status.", ["window": choice("Which view or page.", ["operator", "main", "scan", "routing", "switcher", "setup", "status"])], required: ["window"]),
 
@@ -160,6 +160,9 @@ enum ControlTools {
             let data = try JSONSerialization.data(withJSONObject: obj)
             let c: CueConfig
             do { c = try JSONDecoder().decode(CueConfig.self, from: data) } catch { throw fail("That config doesn't fit the format: \(error)") }
+            if c.cameras.contains(where: \.rtspAddressHasLogin) {
+                throw fail("Stream addresses can't hold a login. A person adds a camera's stream login in Setup, Cameras, under its picture, where it's kept in this Mac's Keychain. Nothing was changed.")
+            }
             store.update { $0 = c }
             done(ok("Config updated", ["config": try configObject()]))
         case "show_window":
@@ -584,7 +587,13 @@ enum ControlTools {
     }
 
     private static func configObject() throws -> [String: Any] {
-        let data = try JSONEncoder().encode(store.config)
+        // Stream addresses never reach Claude with a login in them, even one the Keychain refused.
+        var c = store.config
+        for i in c.cameras.indices {
+            c.cameras[i].rtspMain = c.cameras[i].rtspMain.map { RTSPAddress.split($0).address }
+            c.cameras[i].rtspSub = c.cameras[i].rtspSub.map { RTSPAddress.split($0).address }
+        }
+        let data = try JSONEncoder().encode(c)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
@@ -752,10 +761,11 @@ extension ControlTools {
         case .ndi(let n)?: return ["type": "ndi", "source": n, "receiving": NDIFeedHub.shared.isLive(n).map { $0 as Any } ?? "not shown now"]
         case .rtsp?:
             func stream(_ role: PictureRole) -> [String: Any] {
-                guard case .rtsp(let u)? = CameraPicture.of(c, store, role: role) else { return [:] }
+                guard case .rtsp(let u, _)? = CameraPicture.of(c, store, role: role) else { return [:] }
                 return ["url": u, "state": RTSPFeedHub.shared.status(u)?.text ?? "not shown now", "decoder": RTSPFeedHub.shared.detail(u)]
             }
-            return ["type": "rtsp", "tiles": stream(.tile), "monitors": stream(.monitor)]
+            // Whether a stream login is saved, never the login itself (it stays in the Keychain).
+            return ["type": "rtsp", "tiles": stream(.tile), "monitors": stream(.monitor), "login_saved": StreamLogin.isSaved(c.id)]
         }
     }
 }

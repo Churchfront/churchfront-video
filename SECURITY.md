@@ -23,9 +23,11 @@ release notes if you'd like.
 - **Outbound only to your gear.** The app connects out to the ATEM switcher, the PTZ cameras
   (Canon HTTP, VISCA over IP, RTSP pictures) and NDI sources on the local network. It never
   accepts connections from them.
-- **Camera admin login in the Keychain.** The optional Canon admin login is kept in the macOS
-  Keychain, never in the app's settings file. Canon's control protocol is plain HTTP, so keep the
-  cameras on a production network or VLAN that guests can't join.
+- **Camera logins in the Keychain.** The optional Canon admin login, and any camera's RTSP
+  stream login, are kept in the macOS Keychain, never in the app's settings file, and Claude
+  can't read them. A login typed into a stream address is moved to the Keychain. Canon's
+  control protocol and RTSP are both unencrypted, so keep the cameras on a production network
+  or VLAN that guests can't join.
 
 ## How changes are checked
 
