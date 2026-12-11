@@ -132,11 +132,65 @@ public enum RTSPAddress {
     /// there was none). The address is trimmed; anything that isn't a URL comes back as it was.
     public static func split(_ text: String) -> (address: String, user: String?, password: String?) {
         let t = text.trimmingCharacters(in: .whitespaces)
-        guard var c = URLComponents(string: t), c.user != nil || c.password != nil else { return (t, nil, nil) }
-        let user = c.user ?? "", password = c.password ?? ""
-        c.user = nil
-        c.password = nil
-        return (c.string ?? t, user, password)
+        if var c = URLComponents(string: t), c.user != nil || c.password != nil {
+            let user = c.user ?? "", password = c.password ?? ""
+            c.user = nil
+            c.password = nil
+            return (c.string ?? t, user, password)
+        }
+        return splitByHand(t)
+    }
+
+    /// For a password typed with a character a web address can't carry as it is (@ # ? / and
+    /// others), which URLComponents refuses or reads wrong: the login ends at the @ the
+    /// camera's own address follows, and is kept exactly as typed.
+    private static func splitByHand(_ t: String) -> (address: String, user: String?, password: String?) {
+        guard let scheme = t.range(of: "://") else { return (t, nil, nil) }
+        let rest = t[scheme.upperBound...]
+        let authorityEnd = hostEnd(rest)
+        let at: String.Index
+        if let a = rest[..<authorityEnd].lastIndex(of: "@") {
+            // Where a login belongs, before the path: an address can't have an @ there otherwise.
+            at = a
+        } else {
+            // Past the path's start, an @ is either in the path or in a password holding / ? or #.
+            // A camera address up to a / or ? means it's the path. Not up to a #: a camera is
+            // never sent what follows one, so an @ after it can only be a password's.
+            guard rest[authorityEnd...].first == "#" || !isHost(rest[..<authorityEnd]) else { return (t, nil, nil) }
+            guard let a = rest.indices.last(where: { i in
+                guard rest[i] == "@" else { return false }
+                let after = rest[rest.index(after: i)...]
+                return isHost(after[..<hostEnd(after)])
+            }) else { return (t, nil, nil) }
+            at = a
+        }
+        let login = rest[..<at]
+        let colon = login.firstIndex(of: ":")
+        let user = String(login[..<(colon ?? login.endIndex)])
+        let password = colon.map { String(login[login.index(after: $0)...]) } ?? ""
+        let address = String(t[..<scheme.upperBound]) + String(rest[rest.index(after: at)...])
+        return (address, user, password)
+    }
+
+    /// Where the camera's own address ends: at the path, query or fragment.
+    private static func hostEnd(_ s: Substring) -> Substring.Index {
+        s.firstIndex { "/?#".contains($0) } ?? s.endIndex
+    }
+
+    /// A camera's own address: a name or IP (IPv6 in brackets), with an optional :port.
+    private static func isHost(_ s: Substring) -> Bool {
+        var name = s, port = s[s.endIndex...]
+        if s.first == "[" {
+            guard let close = s.firstIndex(of: "]") else { return false }
+            name = s[s.index(after: s.startIndex)..<close]
+            port = s[s.index(after: close)...]
+            guard name.allSatisfy({ $0.isHexDigit || $0 == ":" || $0 == "." }) else { return false }
+        } else {
+            if let colon = s.firstIndex(of: ":") { name = s[..<colon]; port = s[colon...] }
+            guard name.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || ".-_".contains($0)) }) else { return false }
+        }
+        guard !name.isEmpty else { return false }
+        return port.isEmpty || (port.count > 1 && port.first == ":" && port.dropFirst().allSatisfy { $0.isASCII && $0.isNumber })
     }
 }
 

@@ -187,6 +187,30 @@ final class RTSPTests: XCTestCase {
         XCTAssertEqual(userOnly.user, "viewer")
         XCTAssertEqual(RTSPAddress.split("not an address").address, "not an address")
 
+        // Passwords typed as they are, with characters a web address can't carry raw: the
+        // login still comes out whole, so it never stays in the address.
+        let at = RTSPAddress.split("rtsp://admin:Grace@2024@192.168.1.50:554/1")
+        XCTAssertEqual(at.address, "rtsp://192.168.1.50:554/1")
+        XCTAssertEqual(at.user, "admin")
+        XCTAssertEqual(at.password, "Grace@2024")
+        let hash = RTSPAddress.split("rtsp://admin:no#1@192.168.1.50/live?ch=1")
+        XCTAssertEqual(hash.address, "rtsp://192.168.1.50/live?ch=1")
+        XCTAssertEqual(hash.user, "admin")
+        XCTAssertEqual(hash.password, "no#1")
+        let slash = RTSPAddress.split("rtsp://admin:a/b?c@cam.local/1")
+        XCTAssertEqual(slash.address, "rtsp://cam.local/1")
+        XCTAssertEqual(slash.password, "a/b?c")
+        let percent = RTSPAddress.split("rtsp://admin:50%off@[fe80::1]:554/2")
+        XCTAssertEqual(percent.address, "rtsp://[fe80::1]:554/2")
+        XCTAssertEqual(percent.password, "50%off")
+        let digits = RTSPAddress.split("rtsp://admin:2024#@cam/1")
+        XCTAssertEqual(digits.address, "rtsp://cam/1")
+        XCTAssertEqual(digits.password, "2024#")
+        // An @ in the path of an address with no login is left alone.
+        let path = RTSPAddress.split("rtsp://192.168.1.50:554/live@cam")
+        XCTAssertEqual(path.address, "rtsp://192.168.1.50:554/live@cam")
+        XCTAssertNil(path.user)
+
         // A camera written by hand (or by an older version) with a login in its address: the
         // address in use never has it, and the camera says so, so it can be moved to the Keychain.
         var c = try JSONDecoder().decode(PTZCamera.self, from: Data(#"{"host":"192.168.2.153","rtspMain":"rtsp://u:p@192.168.2.153/1"}"#.utf8))
