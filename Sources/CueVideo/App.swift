@@ -208,7 +208,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AutoTracker.shared.attach()
         // Claude's way in (through the CueVideo MCP server). Not during self-tests, which
         // may run beside the real app.
-        if !booth.store.readOnly { ControlServer.shared.start() }
+        if !booth.store.readOnly { ControlServer.shared.start(); StreamDecks.shared.start() }
         // For screenshots in self-tests: CUEVIDEO_VIEW=engineer or engineer:routing.
         if let v = env["CUEVIDEO_VIEW"] {
             let parts = v.split(separator: ":").map(String.init)
@@ -227,6 +227,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         AutoTracker.shared.stopAll()
         Booth.shared.ptz.stopAllManual()
+        StreamDecks.shared.stop()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { sender.reply(toApplicationShouldTerminate: true) }
         return .terminateLater
     }

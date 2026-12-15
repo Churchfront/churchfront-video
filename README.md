@@ -39,6 +39,17 @@ M/E volunteers run, the source row, key buttons, cameras and each camera's saved
 shots. The app picks up edits to the file within a second, so a person or Claude
 can set Churchfront Video up by editing it. The camera admin login is never in this file.
 
+## Stream Deck
+
+Plug an Elgato Stream Deck into the Mac and its keys appear by themselves: sources (they go to
+Next), Fade, Cut, Black, the key buttons, Preaching and the bumpers, red for Live and green for
+Next. No Elgato software is needed, and it has to be closed, because only one app can use a
+Stream Deck. In Setup > Stream Deck, click a key to change what it does. It can also recall the
+camera on Next's saved shots, mute an audio input or run a macro.
+
+Works with the Stream Deck (15 keys), Mini, XL, Neo and + (its keys, not its dials). Stream and
+Record aren't offered, because the app asks before stopping them.
+
 ## Claude (MCP)
 
 `Churchfront Video.app/Contents/MacOS/cuevideo-mcp` is an MCP server with a tool for every

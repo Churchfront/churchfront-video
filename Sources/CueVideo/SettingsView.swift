@@ -28,13 +28,14 @@ struct SwitcherWindow: View {
 
 /// The parts of Setup, as tabs across the top of the page.
 enum SetupPage: String, CaseIterable, Identifiable {
-    case switcher, sources, keys, cameras, tracking, assistant, file
+    case switcher, sources, keys, deck, cameras, tracking, assistant, file
     var id: String { rawValue }
     var title: String {
         switch self {
         case .switcher: return "Switcher"
         case .sources: return "Sources"
         case .keys: return "Key buttons"
+        case .deck: return "Stream Deck"
         case .cameras: return "Cameras"
         case .tracking: return "Tracking"
         case .assistant: return "AI assistant"
@@ -46,6 +47,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
         case .switcher: return "Where the ATEM is, and which mix the operator runs."
         case .sources: return "The tiles the operator can put on Next, left to right."
         case .keys: return "On and off buttons under Fade and Cut, such as lower thirds, and FreeShow bumper videos."
+        case .deck: return "Run the switcher from an Elgato Stream Deck plugged into this Mac."
         case .cameras: return "The PTZ cameras, the switcher input each one feeds, and their saved shots."
         case .tracking: return "How auto tracking follows a person."
         case .assistant: return "Let Claude set up and run Churchfront Video for you, in plain words."
@@ -55,6 +57,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
     var help: String? {
         switch self {
         case .switcher: return nil
+        case .deck: return "No Elgato software is needed, and it has to be closed: only one app can use a Stream Deck. Keys light red for Live and green for Next, as on the Operate page, and work whichever page or app is in front. Source keys put that source on Next; Fade or Cut takes it live."
         case .sources: return "Keys 1 to 9 and 0 pick the tiles in this order. Leave the name blank to use the camera's name or the switcher's. Until any are added, the row shows every camera. For graphics or lyrics, choose the NDI source showing the same picture (in Churchfront Screens, add an NDI output to that screen) so the tile and the Next and Live monitors show it."
         case .keys: return "Upstream keys cut on and off; DSKs fade at their own rate. Choose an NDI preview with alpha (in Churchfront Screens, send the lower thirds screen to NDI with alpha) to see the key laid over the Next and Live pictures."
         case .cameras: return "Canon (HTTP) works with no camera settings, reports where the camera points, and shows the presets saved on the camera. Most other cameras speak VISCA over IP (UDP 52381); PTZOptics also takes VISCA over TCP (5678). Set the switcher input each camera is plugged into, so putting it on Next lets the operator move it."
@@ -83,6 +86,7 @@ struct SetupTab: View {
             case .switcher: switcher; ZowietekCard()
             case .sources: sources
             case .keys: keyButtons; FreeShowCard()
+            case .deck: StreamDeckPage()
             case .cameras: cameras
             case .tracking: tracking
             case .assistant: AssistantSetup()

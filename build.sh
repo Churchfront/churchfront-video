@@ -1,17 +1,20 @@
 #!/bin/zsh
 # Builds "Churchfront Video.app" (release) next to this script.
+# ./build.sh share builds for Intel and Apple silicon Macs and zips it for other people to download.
 # The executable inside, the bundle ID and the MCP binary keep their CueVideo names on purpose.
 set -e
 cd "$(dirname "$0")"
 MODE=${1:-release}
-swift build -c $MODE
-BIN="$(swift build -c $MODE --show-bin-path)/CueVideo"
+ARCHS=()
+if [ "$MODE" = share ]; then SHARE=1; MODE=release; ARCHS=(--arch arm64 --arch x86_64); fi
+swift build -c $MODE $ARCHS
+BIN="$(swift build -c $MODE $ARCHS --show-bin-path)/CueVideo"
 APP="Churchfront Video.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/CueVideo"
 cp "$(dirname "$BIN")/cuevideo-mcp" "$APP/Contents/MacOS/cuevideo-mcp"
-cp Resources/Figtree-VariableFont_wght.ttf "$APP/Contents/Resources/"
+cp Resources/Figtree-VariableFont_wght.ttf Resources/OFL.txt LICENSE NOTICE "$APP/Contents/Resources/"
 [ -f Resources/AppIcon.icns ] && cp Resources/AppIcon.icns "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -23,8 +26,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleIdentifier</key><string>com.churchfront.cuevideo</string>
   <key>CFBundleExecutable</key><string>CueVideo</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.2</string>
-  <key>CFBundleVersion</key><string>3</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>4</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSHighResolutionCapable</key><true/>
@@ -34,8 +37,20 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+# Copies shared with other people say plainly that they aren't Churchfront's own release.
+[ -n "$SHARE" ] && cat > "$APP/Contents/Resources/MODIFIED.txt" <<'NOTE'
+This is a modified build of Churchfront Video, shared by a church under the Apache License 2.0
+(LICENSE). It is not an official release and is not supported or endorsed by Churchfront LLC.
+Original: https://github.com/Churchfront/churchfront-video
+Changes:  https://github.com/eugeno191-cloud/churchfront-video/tree/shot-pictures
+NOTE
 codesign --force --deep --sign - "$APP"
 # Tell Finder and the Dock the bundle changed, so they drop the icon they remembered.
 touch "$APP"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" 2>/dev/null || true
 echo "Built $(pwd)/$APP"
+if [ -n "$SHARE" ]; then
+  mkdir -p dist
+  ditto -c -k --keepParent "$APP" dist/Churchfront-Video-mac.zip
+  echo "Zipped $(pwd)/dist/Churchfront-Video-mac.zip"
+fi

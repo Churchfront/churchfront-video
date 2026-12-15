@@ -281,10 +281,12 @@ struct CueConfig: Codable, Equatable {
     /// The faders on the Operate page, left to right. Left out: every input whose audio is
     /// on or follows video, and the XLR and RCA inputs.
     var audio: [AudioChannel]?
+    /// Elgato Stream Decks plugged into this Mac.
+    var streamDeck = StreamDeckSetup()
 
     init() {}
 
-    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning, zowietek, freeshow, audio }
+    private enum Keys: String, CodingKey { case atemHost, me, sources, cameras, keys, trackSpeed, ptzSpeed, trackTilt, trackZoom, mixNames, pictures, screens, routes, framing, trackTuning, zowietek, freeshow, audio, streamDeck }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: Keys.self)
@@ -306,6 +308,7 @@ struct CueConfig: Codable, Equatable {
         zowietek = try c.decodeIfPresent(ZowietekSetup.self, forKey: .zowietek) ?? ZowietekSetup()
         freeshow = try c.decodeIfPresent(FreeShowSetup.self, forKey: .freeshow) ?? FreeShowSetup()
         audio = try c.decodeIfPresent([AudioChannel].self, forKey: .audio)
+        streamDeck = try c.decodeIfPresent(StreamDeckSetup.self, forKey: .streamDeck) ?? StreamDeckSetup()
     }
 }
 
