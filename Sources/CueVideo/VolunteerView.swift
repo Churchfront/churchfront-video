@@ -291,7 +291,7 @@ struct FramePanel: View {
                     .frame(width: 170, height: 170)
                 ZoomRocker { ptz.zoom($0) }.frame(width: 44, height: 170)
                 VStack(alignment: .leading, spacing: T.s2) {
-                    SmallButton("Focus") { ptz.focusOnce() }.frame(width: 140)
+                    FocusButton().frame(width: 140)
                     if let t = target { TrackButton(camera: t).frame(width: 140) }
                     if let t = target, !ptz.online.contains(t.id) {
                         Text("Not answering").font(.sans(11, .semibold)).foregroundStyle(T.warning)
@@ -875,5 +875,18 @@ struct TrackingBadge: View {
         }
         .buttonStyle(PressStyle())
         .help("Stop auto tracking")
+    }
+}
+
+/// Focuses the camera on Next: its own one-push focus, or from the picture (VISCA cameras),
+/// showing "Focusing" while that runs.
+struct FocusButton: View {
+    @EnvironmentObject var ptz: PTZController
+    @ObservedObject private var focuser = PictureFocus.shared
+
+    var body: some View {
+        let busy = ptz.selected.map { focuser.busy.contains($0) } ?? false
+        SmallButton(busy ? "Focusing…" : "Focus") { PictureFocus.focusOnce(nil) }
+            .disabled(busy)
     }
 }

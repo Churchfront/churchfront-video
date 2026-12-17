@@ -234,7 +234,7 @@ struct BoothCommands: Commands {
             }
             .disabled(cast.names.isEmpty)
             Divider()
-            Button("Focus the Camera on Next") { if let c = booth.cameraOnNext { booth.ptz.focusOnce(camera: c.id) } }
+            Button("Focus the Camera on Next") { if let c = booth.cameraOnNext { PictureFocus.focusOnce(c.id) } }
                 .keyboardShortcut("f", modifiers: [.command, .shift])
             }
             .disabled(booth.view != .operate)

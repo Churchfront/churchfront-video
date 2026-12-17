@@ -63,7 +63,7 @@ enum ControlTools {
         tool("camera_zoom", "Zoom a camera for a short time, then stop. Speed -1 (wide) to 1 (tight).",
              ["camera": camera, "speed": num("-1 (wide) to 1 (tight)."), "duration_ms": int("50 to 5000 ms. Default 500."), "allow_live": allowLive], required: ["speed"]),
         tool("camera_stop", "Stop any pan, tilt and zoom on a camera.", ["camera": camera]),
-        tool("camera_focus", "Focus a camera: once (one-shot autofocus, like the Focus button), auto, or manual.",
+        tool("camera_focus", "Focus a camera: once (like the Focus button: a Canon's own one-shot autofocus; a VISCA camera such as a PTZOptics is focused from its picture, sweeping the lens for about 12 seconds and leaving it in manual focus, so use it on a camera that isn't Live), auto, or manual.",
              ["camera": camera, "mode": choice("Focus mode.", ["once", "auto", "manual"]), "allow_live": allowLive], required: ["mode"]),
         tool("get_routing", "Video routing in plain words: what each M/E mix is for and shows, every aux output with the screen it feeds, its wiring note and the picture it gets now, and the volunteer routing buttons (lit or not)."),
         tool("route_screen", "Send a picture to a screen (all of its linked aux outputs) or to one aux. Changes what that screen shows right away. Screens hidden from volunteers (encoders, recorders, patch bay feeds) need allow_hidden: true; confirm with the person first, since one may feed the live stream.",
@@ -96,7 +96,7 @@ enum ControlTools {
              ["camera": camera, "gain": int("Tenths of a dB."), "shutter": int("Shutter speed denominator."), "iris": int("f-number times 100."),
               "white_balance": any("auto, daylight, tungsten, or kelvin as a number such as 4300."),
               "auto": bool("Auto exposure: the camera sets gain, shutter and iris itself. Not with gain, shutter or iris."), "allow_live": allowLive]),
-        tool("camera_snapshots", "A still picture from each camera Churchfront Video has a picture for (or the ones named): Canon cameras, and others with an NDI picture set for their switcher input (that one is NDI's small preview, about 640 wide). With color measurements, to compare and match them: average red, green and blue, the color cast (red÷green and blue÷green; balanced is about 1), brightness (0 to 255), and the share of the picture clipped to white or crushed to black. Point the cameras at the same scene to compare fairly. Fix differences with set_exposure or match_exposure.",
+        tool("camera_snapshots", "A still picture from each camera Churchfront Video has a picture for (or the ones named): from its RTSP sub stream, its NDI picture, or a Canon's own preview (about 640 wide). With color measurements, to compare and match them: average red, green and blue, the color cast (red÷green and blue÷green; balanced is about 1), brightness (0 to 255), and the share of the picture clipped to white or crushed to black. Point the cameras at the same scene to compare fairly. Fix differences with set_exposure or match_exposure.",
              ["cameras": ["type": "array", "items": ["type": ["string", "integer"]], "description": "Cameras to look at. Leave out for all."],
               "pictures": bool("Include the pictures themselves (default true). False gives only the measurements.")]),
         tool("match_exposure", "Make cameras match one camera's exposure: copies gain, shutter, iris and white balance (or only the settings named) from one camera to the others, each value snapped to the nearest the other camera accepts (models differ). Leave out to for every other camera. Cameras on Live are skipped unless allow_live is true.",
@@ -224,7 +224,10 @@ enum ControlTools {
         case "camera_focus":
             let c = try cam(a, changing: true)
             switch a["mode"] as? String {
-            case "once": ptz.focusOnce(camera: c.id)
+            case "once":
+                // Focusing from the picture takes several seconds; answer when it's done.
+                PictureFocus.focusOnce(c.id) { why in done(why.map { ["error": $0] } ?? ok("Focused \(c.name)")) }
+                return
             case "auto": ptz.autoFocus(true, camera: c.id)
             case "manual": ptz.autoFocus(false, camera: c.id)
             default: throw fail("mode is once, auto or manual.")

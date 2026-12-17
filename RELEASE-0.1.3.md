@@ -34,6 +34,15 @@ Churchfront Video can now show a camera's live picture over RTSP. That's the way
 - **River Run's tracking settings:** tilt on, speed 1, correction 1.2, latency 0.18 s (the measured median).
 - **Not yet checked with a person walking.** Speeds are no longer learned from position reads on VISCA cameras, so how fast the camera really turns for each speed is taken as sent.
 
+## Tracking that stops when they stop, headroom, and focus
+
+- **Measured speed steps.** VISCA offers fixed speed steps, and a PTZOptics' slowest is 1.74°/s. On a tight shot (4.5° wide) every slow speed tracking asked for landed on step 1 or 2, so the camera couldn't slow down: it ran on past someone stopping, and tiny corrections flipped between full steps either way (the hard swing back). Each step's real speed is now measured (pan 1.74 to 91.5°/s, tilt to 59°/s, the same at any zoom), and tracking asks for the nearest step knowing what it will get.
+- **Quicker to let go of a walk.** The camera judges where the person will be once a command takes effect, a person's speed settles faster when it drops, a walk fades over 0.4 s instead of 0.6, and over 0.2 s once their picture drifts back against the way they were walking (the camera running past them). It still eases rather than halting.
+- **No straight reversals.** A VISCA camera stops before turning back, and turns back only after 0.4 s if it's still needed (sooner at the frame's edge).
+- **Headroom always applies.** A Headroom press moves the eye line 0.02 of the frame, but River Run's tilt dead zone is 0.12, so presses often did nothing. A change of eye line (Headroom, or a new shot size) now tilts to the new line however small, stopping there, then the usual dead zone applies.
+- **Focus from the picture.** Cams 3 and 4 wouldn't focus: they acknowledge one-push focus but ignore it in manual focus, and their autofocus never moved the lens. Focus on a VISCA camera now sweeps the lens and keeps the sharpest position by the strength of the picture's strongest edges, which works on a dark stage. Cam 3 went from soft (843) to sharp (663); Cam 4 to 810.
+- **Note:** two Macs showing the same camera on Next is two viewers of its main stream; a third viewer was refused. Run one booth app in services.
+
 ## Stream paths confirmed at River Run (2026-11-25, ffprobe over TCP)
 
 | Camera | Main `/1` | Sub `/2` |
@@ -52,7 +61,7 @@ Cam 2's main stream is set to 720p60 while Cams 3 and 4 send 1080p30. That's wor
 - All six streams open at once in the release build: every one decoded in hardware, first picture within about a second, 26% of one processor core in total.
 - Pulled cable (simulated with a relay that goes silent): Offline, "No video for 5 seconds", retried with backoff, then Live again on its own. The other camera kept running.
 - The OBSBOT's H.264 lets the decoder hold pictures back for reordering. The first build lost those and showed it at 1 to 3 fps. Fixed: every picture the decoder hands back is kept, and while a stream never reorders (no B-frames, as on all four cameras) each picture is asked for straight away, so no frames of delay are added. All eight streams at once (four mains, three subs, the OBSBOT's H.265): 30 fps each (60 on Cam 2's main), 2 to 5 ms to decode, 22% of one core.
-- 58 unit tests pass, including 15 for the RTSP parts (SDP, RTP reassembly, lost packets, size limits, Digest login, logins kept out of addresses, old config files).
+- 60 unit tests pass, including 15 for the RTSP parts (SDP, RTP reassembly, lost packets, size limits, Digest login, logins kept out of addresses, old config files) and 2 for the VISCA speed steps and focus scoring.
 - `CUEVIDEO_RTSPTEST=url,url` runs the stream check headlessly. It only watches video, so it's safe during a service.
 
 ## Still to test on site

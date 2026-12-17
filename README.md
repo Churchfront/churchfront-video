@@ -97,6 +97,14 @@ Previews use NDI's low-bandwidth preview stream, so they cost little network or 
 
 Each camera's picture can come over RTSP (Setup, Cameras, Picture), which works with PTZOptics, OBSBOT and most IP cameras with no NDI license. Churchfront Video speaks RTSP itself (`Sources/CueVideo/RTSPFeed.swift`): it asks for the video over the RTSP connection (TCP), reassembles H.264 or H.265 from RTP, and decodes each picture on the Mac's hardware decoder the moment it arrives. There is no buffering and no third-party library. Tiles, tracking and snapshots use the sub stream. The Next and Live monitors use the main stream. A dropped stream shows Offline with the reason and reconnects on its own (2 s, backing off to 10). In the config file, a camera takes `"video": "rtsp"` and, optionally, `rtspMain`, `rtspSub` (default `rtsp://host:554/1` and `/2`), `rtspTiles` and `rtspMonitors`. `CUEVIDEO_RTSPTEST=url,url` checks streams headlessly and only watches video.
 
+## Focus on PTZOptics (VISCA) cameras
+
+Older PTZOptics ignore VISCA's one-push focus in manual focus, and their autofocus doesn't move the lens on a dim stage. So for VISCA cameras, **Focus** (and Claude's `camera_focus` with `once`) focuses from the picture: it finds the lens's far end at the current zoom, sweeps 13 positions from far to near and then 9 around the best, scores each by the strength of the strongest edges in the full-size picture (robust on a dark stage), and leaves the lens in manual focus on the sharpest. It takes about 12 seconds and shows on that camera's picture, so use it on Next. Canon cameras keep their own one-shot autofocus.
+
+## VISCA speeds
+
+VISCA cameras offer fixed speed steps. `VISCAUnits.ptzOptics` holds each step's real speed, measured on River Run's PTZOptics 30X HD (pan 1.74°/s at step 1 up to 91.5°/s at 24; the same at any zoom). Auto tracking asks for the nearest step and knows the speed it will really get, judges where the person will be once a command takes effect, and never reverses straight from one way to the other. At a very tight zoom the slowest step is quicker than a slow walk, so the camera follows in short glides there.
+
 ## Auto tracking
 
 **Track** (under the joystick) makes the Canon camera on Next follow the person nearest the middle of its shot. Click a person on the Next picture to follow them instead. Churchfront Video finds people and their body landmarks (eyes, shoulders, hips, ankles) in the camera's preview picture with Apple's Vision framework. It works out whether the shot is **shoulders up**, **waist up** or **full length**, and frames it the way a broadcast operator would:

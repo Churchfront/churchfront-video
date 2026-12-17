@@ -140,6 +140,13 @@ final class AutoTracker: ObservableObject {
         var sentAt = Date()
         var sentLog: [(at: Date, pan: Double, tilt: Double)] = []
         var lastEye: (p: CGPoint, at: Date)?
+        /// The eye line last framed to. When it changes (Headroom, or a new shot size) the
+        /// camera tilts to the new line however small the change, then settles as usual.
+        var framedEyeLine: Double?
+        /// While reframing to a new eye line: which way the eyes have to go (1 up, -1 down).
+        var reframeY: Double?
+        /// When each axis last stopped, and which way it had been going (VISCA reversal hold).
+        var panStop: (at: Date, dir: Double)?, tiltStop: (at: Date, dir: Double)?
         var imgVX = 0.0, imgVY = 0.0         // the person's motion in the picture, frames a second
         var moveX = 0.0, moveY = 0.0         // their real motion (right and up), frames a second
         var polling = false
@@ -161,6 +168,9 @@ final class AutoTracker: ObservableObject {
         /// Walking: how sure we are they're walking each way (-1 to 1; the sign is the direction),
         /// and their steady walking speed in frames a second, held through a moment's dip.
         var walkW = 0.0, walkSpeed = 0.0, walkWY = 0.0, walkSpeedY = 0.0
+        /// Since when the camera has been running past them: their picture drifting back
+        /// against the way they were walking, as it does the moment they stop.
+        var outrunSince: Date?, outrunSinceY: Date?
         /// Their shoulder span squared up to the camera (the widest lately), and which way their
         /// whole body has been turned (-1 left, 1 right, 0 square on) and since when.
         var squareSpan: Double?, turn = 0, turnSince = Date()
@@ -538,8 +548,10 @@ final class AutoTracker: ObservableObject {
             let dt = b.at.timeIntervalSince(a.at)
             if dt > 0.05, dt < 1 { camRX = (b.pan - a.pan) / dt / fovX; camRY = (b.tilt - a.tilt) / dt / fovY }
         }
-        s.moveX += ((s.imgVX + camRX) - s.moveX) * 0.2
-        s.moveY += ((camRY - s.imgVY) - s.moveY) * 0.2
+        // Their speed settles quickly when it drops (they stop) and more calmly when it rises.
+        func follow(_ m: inout Double, _ v: Double) { m += (v - m) * (abs(v) < abs(m) || v * m < 0 ? 0.4 : 0.2) }
+        follow(&s.moveX, s.imgVX + camRX)
+        follow(&s.moveY, camRY - s.imgVY)
         // Which way their whole body is turned: shoulders narrower than usual for them, and the
         // head pointing the same way, held a moment. A head turn alone (looking to one side of
         // the room from a music stand) leaves the shoulders square, so it doesn't count.
@@ -557,9 +569,20 @@ final class AutoTracker: ObservableObject {
         // is given their walking speed, smoothed and held through a moment's dip, in proportion
         // to that sureness. An on-off switch here sent the camera fast, then slow, then fast
         // again, as their measured speed wobbled either side of the line.
-        func walking(_ v: Double, _ w: inout Double, _ speed: inout Double, _ min: Double, toward: Int) -> Double {
-            let d = v > min ? 1 : (v < -min ? -1 : 0)
-            w = Self.walkWeight(w, moving: d, dt: dtFrame, rise: Self.walkConfirm(direction: d, bodyTurn: toward))
+        // The moment they stop, the camera is still turning, so their picture drifts back the
+        // way they came. Held for a sixth of a second, that lets go of the walk in a fifth of
+        // a second instead of 0.4, still easing (see easeRate), so the camera glides to a stop.
+        func outrun(_ w: Double, _ picture: Double, _ since: inout Date?) -> Bool {
+            let against = (w > 0.3 && picture < -0.08) || (w < -0.3 && picture > 0.08)
+            if !against { since = nil; return false }
+            if since == nil { since = now }
+            return now.timeIntervalSince(since!) > 0.16
+        }
+        let outrunX = outrun(s.walkW, s.imgVX, &s.outrunSince)
+        let outrunY = outrun(s.walkWY, -s.imgVY, &s.outrunSinceY)
+        func walking(_ v: Double, _ w: inout Double, _ speed: inout Double, _ min: Double, toward: Int, outrun: Bool) -> Double {
+            let d = outrun ? 0 : (v > min ? 1 : (v < -min ? -1 : 0))
+            w = Self.walkWeight(w, moving: d, dt: dtFrame, rise: Self.walkConfirm(direction: d, bodyTurn: toward), fall: outrun ? 0.2 : 0.4)
             if w == 0 { speed = 0; return 0 }
             if d != 0, (d > 0) == (w > 0) { speed += (v - speed) * 0.15 }
             guard (speed > 0) == (w > 0) else { return 0 }
@@ -567,8 +590,8 @@ final class AutoTracker: ObservableObject {
             return speed * a * a * (3 - 2 * a)   // eased in and out
         }
         let walkMin = tune.walkThreshold ?? 0.12
-        let walkVX = walking(s.moveX, &s.walkW, &s.walkSpeed, walkMin, toward: bodyDir)
-        let walkVY = walking(s.moveY, &s.walkWY, &s.walkSpeedY, walkMin * 1.25, toward: 0)
+        let walkVX = walking(s.moveX, &s.walkW, &s.walkSpeed, walkMin, toward: bodyDir, outrun: outrunX)
+        let walkVY = walking(s.moveY, &s.walkWY, &s.walkSpeedY, walkMin * 1.25, toward: 0, outrun: outrunY)
         let walkingX = abs(s.walkW) > 0.3, walkingY = abs(s.walkWY) > 0.3
         let relX = s.imgVX, relY = -s.imgVY
 
@@ -587,12 +610,28 @@ final class AutoTracker: ObservableObject {
         let box = person.core
         let urgency = Self.edgeUrgency(core: box, eyeX: eye.x, right: ex > 0)
 
+        // A VISCA camera's speeds are known (measured steps), so judge where they'll be by the
+        // time a command takes effect: the picture is `latency` old, and since it was taken
+        // they and the camera have both kept moving. That stops the camera as it arrives
+        // rather than a picture-delay late, the overshoot that made it run on past someone
+        // stopping and then swing back.
+        let visca = isVISCA(s.camera)
+        let camNowX = s.sentPan / 100 * s.gainPan / fovX, camNowY = s.sentTilt / 100 * s.gainTilt / fovY
+        let exP = visca ? ex + (s.moveX - camNowX) * latency : ex
+        let eyP = visca ? ey + (s.moveY - camNowY) * latency : ey
+
         // Move while they're off the mark or walking; settle once they stand still on it.
-        if abs(ex) > size.deadX || walkingX || urgency > 0 { s.panning = true }
-        else if abs(ex) < size.deadX * 0.5 && !walkingX { s.panning = false }
+        if abs(exP) > size.deadX || walkingX || urgency > 0 { s.panning = true }
+        else if abs(exP) < size.deadX * 0.5 && !walkingX { s.panning = false }
         let tiltOn = config.trackTilt
-        if tiltOn, abs(ey) > size.deadY || walkingY { s.tilting = true }
-        else if !tiltOn || (abs(ey) < size.deadY * 0.5 && !walkingY) { s.tilting = false }
+        if s.framedEyeLine.map({ abs($0 - size.eyeLine) > 0.001 }) ?? false, abs(eyP) > 0.012 { s.reframeY = eyP > 0 ? 1 : -1 }
+        s.framedEyeLine = size.eyeLine
+        if tiltOn, let dir = s.reframeY {
+            // A new headroom: tilt to it however small the change, and stop once the eyes are
+            // there or past it (never chasing back), then the usual dead zone again.
+            if eyP * dir < 0.012 { s.reframeY = nil; s.tilting = walkingY } else { s.tilting = true }
+        } else if tiltOn, abs(eyP) > size.deadY || walkingY { s.tilting = true }
+        else if !tiltOn || (abs(eyP) < size.deadY * 0.5 && !walkingY) { s.tilting = false }
         _ = (relX, relY)
 
         // The camera speed to ask for, in frames a second: their own speed, plus a gentle pull
@@ -605,16 +644,38 @@ final class AutoTracker: ObservableObject {
             let want = on ? move + kp * e : 0
             return Self.easeRate(from: prev, to: want, dt: dtFrame, urgent: urgency > 0.3, speed: k)
         }
-        let camNowX = s.sentPan / 100 * s.gainPan / fovX, camNowY = s.sentTilt / 100 * s.gainTilt / fovY
-        let rx = rate(ex, walkVX, s.panning, camNowX)
-        let ry = rate(ey, walkVY, s.tilting, camNowY)
+        let rx = rate(exP, walkVX, s.panning, camNowX)
+        let ry = rate(eyP, walkVY, s.tilting, camNowY)
         let camX = camRX
         // Back into the camera's units: degrees a second (× 100), allowing for how it really turns.
         func units(_ r: Double, _ fov: Double, _ g: Double, _ correcting: Bool) -> Double {
             Self.cameraSpeed(raw: r * fov * 100 / max(0.05, g), correcting: correcting)
         }
-        let pan = units(rx, fovX, s.gainPan, s.panning)
-        let tilt = units(ry, fovY, s.gainTilt, s.tilting)
+        var pan = units(rx, fovX, s.gainPan, s.panning)
+        var tilt = units(ry, fovY, s.gainTilt, s.tilting)
+        if visca {
+            // The step the camera will really run, so what's logged and fed back is real.
+            // While correcting, anything above nothing is at least the slowest step; settling,
+            // under half the slowest is a stop.
+            let u = VISCAUnits.ptzOptics
+            func real(_ v: Double, tilt: Bool, moving: Bool) -> Double {
+                guard v != 0 else { return 0 }
+                return (v < 0 ? -1 : 1) * u.step(v / 100, tilt: tilt, atLeastSlowest: moving).rate * 100
+            }
+            pan = real(pan, tilt: false, moving: s.panning)
+            tilt = real(tilt, tilt: true, moving: s.tilting)
+            // Never straight from one way to the other: the slowest step is quick on a tight
+            // shot, so tiny corrections flipping direction swung the shot back and forth. Stop
+            // first, and turn back only after 0.4 s if it's still needed (or at the frame's edge).
+            func hold(_ v: Double, _ sent: Double, _ stop: inout (at: Date, dir: Double)?) -> Double {
+                if sent != 0, v * sent < 0 { stop = (now, sent); return 0 }
+                if sent != 0, v == 0 { stop = (now, sent) }
+                if sent == 0, v != 0, let st = stop, v * st.dir < 0, now.timeIntervalSince(st.at) < 0.4, urgency < 0.5 { return 0 }
+                return v
+            }
+            pan = hold(pan, s.sentPan, &s.panStop)
+            tilt = hold(tilt, s.sentTilt, &s.tiltStop)
+        }
         let d = s.lastDrive
         TrackLog.shared.write(String(format: "%.3f,%@,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.0f,%.0f,%.2f,%d,%.3f,%.3f,%d,%.2f,%.2f,%.3f,%.1f,%.1f,%d",
             now.timeIntervalSince1970, cameras[s.camera]?.name ?? "?", eye.x, ex, ey, s.imgVX, s.moveX, camX, rx,
@@ -672,7 +733,7 @@ final class AutoTracker: ObservableObject {
     /// How sure we are someone is walking, -1 to 1 (the sign is the direction), after one
     /// frame: clear movement one way (`moving`) builds it to full in `rise` seconds; no clear
     /// movement, or movement the other way, lets it fade to nothing over `fall` seconds first.
-    static func walkWeight(_ w: Double, moving: Int, dt: Double, rise: Double, fall: Double = 0.6) -> Double {
+    static func walkWeight(_ w: Double, moving: Int, dt: Double, rise: Double, fall: Double = 0.4) -> Double {
         let dir = w > 0 ? 1 : (w < 0 ? -1 : 0)
         if moving != 0, dir == 0 || dir == moving { return max(-1, min(1, w + Double(moving) * dt / rise)) }
         let faded = w - Double(dir) * dt / fall
