@@ -54,6 +54,28 @@ final class CameraStopTests: XCTestCase {
         XCTAssertEqual(a.zooms.last, true, "zoom wasn't stopped")
     }
 
+    // MARK: Focus by hand (the focus wheel)
+
+    /// The focus wheel sends only the lens position, as four nibbles; setting focus by
+    /// position (the Focus button's sweep) puts the camera in manual focus first.
+    func testFocusWheelSendsThePositionAndSetFocusGoesManualFirst() throws {
+        let a = try FakeVISCACamera()
+        var cam = PTZCamera(); cam.host = "127.0.0.1"; cam.port = a.port; cam.proto = .sonyUDP
+        let ptz = PTZController(load: false)
+        ptz.cameras = [cam]
+        let manual: [UInt8] = [0x81, 0x01, 0x04, 0x38, 0x03, 0xFF]
+        let at1A2B: [UInt8] = [0x81, 0x01, 0x04, 0x48, 0x01, 0x0A, 0x02, 0x0B, 0xFF]
+
+        ptz.moveFocus(0x1A2B, camera: cam.id)
+        wait(1) { a.commands.contains(at1A2B) }
+        XCTAssertEqual(a.commands.filter { $0.count > 3 && $0[1] == 0x01 && $0[2] == 0x04 }, [at1A2B], "the wheel should send the position alone")
+
+        ptz.setFocus(0x0400, camera: cam.id)
+        let at0400: [UInt8] = [0x81, 0x01, 0x04, 0x48, 0x00, 0x04, 0x00, 0x00, 0xFF]
+        wait(1) { a.commands.contains(at0400) }
+        XCTAssertEqual(Array(a.commands.suffix(2)), [manual, at0400])
+    }
+
     // MARK: A Canon request fails while a stop is waiting
 
     /// Canon commands go one at a time. If one fails (here the camera turns down an exposure
@@ -80,6 +102,50 @@ final class CameraStopTests: XCTestCase {
     }
 }
 
+/// A camera that follows people itself (OBSBOT Tail 2): CueVideo only turns its tracking on
+/// and off, and reads whether it's on, over VISCA. (From the obsbot-own-tracking work.)
+final class OwnTrackingTests: XCTestCase {
+
+    private func wait(_ seconds: Double, until: () -> Bool = { false }) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end, !until() { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    }
+
+    func testTheSettingIsReadFromTheConfigFile() throws {
+        let on = try JSONDecoder().decode(PTZCamera.self, from: Data(#"{"host":"192.168.2.153","ownTracking":true}"#.utf8))
+        XCTAssertTrue(on.ownTracking)
+        let off = try JSONDecoder().decode(PTZCamera.self, from: Data(#"{"host":"192.168.2.154"}"#.utf8))
+        XCTAssertFalse(off.ownTracking)
+        let again = try JSONDecoder().decode(PTZCamera.self, from: JSONEncoder().encode(on))
+        XCTAssertTrue(again.ownTracking, "the setting was lost when the cameras were saved")
+    }
+
+    func testTrackingIsTurnedOnAndOff() throws {
+        let cam = try FakeVISCACamera()
+        var c = PTZCamera(); c.host = "127.0.0.1"; c.port = cam.port; c.proto = .sonyUDP; c.ownTracking = true
+        let ptz = PTZController(load: false)
+        ptz.cameras = [c]
+        ptz.setOwnTracking(true, camera: c.id)
+        wait(1) { cam.tracking == [true] }
+        ptz.setOwnTracking(false, camera: c.id)
+        wait(1) { cam.tracking == [true, false] }
+        XCTAssertEqual(cam.tracking, [true, false], "expected 81 01 8E 00 02 FF then 81 01 8E 00 03 FF")
+    }
+
+    func testWhetherTrackingIsOnIsRead() throws {
+        let cam = try FakeVISCACamera()
+        cam.trackingOn = true
+        var c = PTZCamera(); c.host = "127.0.0.1"; c.port = cam.port; c.proto = .sonyUDP; c.ownTracking = true
+        let ptz = PTZController(load: false)
+        ptz.cameras = [c]
+        wait(0.3)
+        var answer: Bool??
+        ptz.readOwnTracking(camera: c.id) { answer = .some($0) }
+        wait(1) { answer != nil }
+        XCTAssertEqual(answer, .some(true))
+    }
+}
+
 // MARK: - Pretend cameras
 
 /// Listens on a UDP port and records the VISCA pan/tilt and zoom commands it's sent.
@@ -88,12 +154,21 @@ final class FakeVISCACamera {
     private let listener: NWListener
     private let queue = DispatchQueue(label: "fake.visca")
     private let lock = NSLock()
-    private var _moves: [Move] = [], _zooms: [Bool] = []
+    private var _moves: [Move] = [], _zooms: [Bool] = [], _commands: [[UInt8]] = [], _tracking: [Bool] = [], _trackingOn = false
     private(set) var port: UInt16 = 0
 
     var moves: [Move] { lock.lock(); defer { lock.unlock() }; return _moves }
     /// One entry per zoom command: true for a zoom stop.
     var zooms: [Bool] { lock.lock(); defer { lock.unlock() }; return _zooms }
+    /// One entry per OBSBOT tracking command: true for on.
+    var tracking: [Bool] { lock.lock(); defer { lock.unlock() }; return _tracking }
+    /// What it answers when asked whether its own tracking is on.
+    var trackingOn: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _trackingOn }
+        set { lock.lock(); _trackingOn = newValue; lock.unlock() }
+    }
+    /// Every VISCA message received, in order, without the VISCA over IP header.
+    var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
 
     init() throws {
         listener = try NWListener(using: .udp, on: .any)
@@ -117,11 +192,20 @@ final class FakeVISCACamera {
             if let data, data.count > 8 {
                 let v = [UInt8](data.dropFirst(8))  // after the VISCA over IP header
                 self.lock.lock()
+                self._commands.append(v)
                 // Pan/tilt drive: 81 01 06 01 speed speed pan tilt FF; 03 03 is stop.
                 if v.count == 9, v[2] == 0x06, v[3] == 0x01 { self._moves.append(Move(isStop: v[6] == 0x03 && v[7] == 0x03)) }
                 // Zoom: 81 01 04 07 xx FF; 00 is stop.
                 if v.count == 6, v[2] == 0x04, v[3] == 0x07 { self._zooms.append(v[4] == 0x00) }
+                // OBSBOT tracking: 81 01 8E 00 0p FF (2 on, 3 off); asked with 81 09 8E 00 FF.
+                if v.count == 6, v[1] == 0x01, v[2] == 0x8E, v[3] == 0x00 { self._tracking.append(v[4] == 0x02); self._trackingOn = v[4] == 0x02 }
+                let askedTracking = v == [0x81, 0x09, 0x8E, 0x00, 0xFF]
+                let on = self._trackingOn
                 self.lock.unlock()
+                if askedTracking {
+                    let reply: [UInt8] = [0x90, 0x50, on ? 0x02 : 0x03, 0xFF]
+                    c.send(content: Data([0x01, 0x11, 0x00, UInt8(reply.count)] + data[4..<8] + reply), completion: .contentProcessed { _ in })
+                }
             }
             if err == nil { self.receive(c) }
         }

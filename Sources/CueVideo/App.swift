@@ -136,6 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         booth.store.attach(booth)
         AutoTracker.shared.attach()
+        AutoSwitch.shared.attach()
+        FocusFollow.shared.attach()
         // Claude's way in (through the CueVideo MCP server). Not during self-tests, which
         // may run beside the real app.
         if !booth.store.readOnly { ControlServer.shared.start() }
@@ -210,9 +212,9 @@ struct BoothCommands: Commands {
             Button("Cut (Space)") { booth.atem.cut(me: booth.me) }
             Button("Fade (Return)") { booth.atem.auto(me: booth.me) }
             Button("Fade to Black") { booth.atem.fadeToBlack(me: booth.me) }
-            if !store.config.keys.isEmpty {
+            if !store.keyButtons(booth.atem.state).isEmpty {
                 Divider()
-                ForEach(store.config.keys) { k in
+                ForEach(store.keyButtons(booth.atem.state)) { k in
                     Button("\(k.label) On or Off") { k.toggle(booth.atem) }
                 }
             }

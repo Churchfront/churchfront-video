@@ -41,7 +41,7 @@ enum ControlTools {
         // Status and setup
         tool("get_status", "Everything Churchfront Video knows right now: switcher connection, what's Live and Next on each M/E, keys, DSKs, aux, macros, recording and streaming, every source, the volunteer source row and key buttons, and each camera's connection, control, exposure, saved shots and on-camera presets."),
         tool("get_config", "The setup as saved in Churchfront Video's config file (JSON): switcher address, volunteer M/E, source row, key buttons, cameras and their saved shots."),
-        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. Each camera takes video (where its live picture comes from: off, canon, ndi or rtsp; RTSP needs no license and suits PTZOptics, OBSBOT and most IP cameras), ndi (with video ndi), rtspMain and rtspSub (with video rtsp; left out they are rtsp://host:554/1 and /2, the PTZOptics paths; never with a login in them: a camera whose stream needs one gets it from a person in Setup, Cameras, kept in the Keychain), rtspTiles (sub by default) and rtspMonitors (main by default). pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
+        tool("update_config", "Change the setup. Give any of the top-level fields (atemHost, me, sources, keys, cameras, trackSpeed 0.5 to 4, ptzSpeed 0.25 to 2 (manual camera control speed), trackTilt, trackZoom). Sources and keys take an optional ndi: an NDI source name from list_ndi_sources. Each camera takes video (where its live picture comes from: off, canon, ndi or rtsp; RTSP needs no license and suits PTZOptics, OBSBOT and most IP cameras), ndi (with video ndi), rtspMain and rtspSub (with video rtsp; left out they are rtsp://host:554/1 and /2, the PTZOptics paths; never with a login in them: a camera whose stream needs one gets it from a person in Setup, Cameras, kept in the Keychain), rtspTiles (sub by default) and rtspMonitors (main by default), and pictureDelay (seconds its picture runs behind, for auto tracking; left out 0.45, a PTZOptics sub stream; an OBSBOT Tail 2 is about 0.2). pictures ({input number: NDI source name}, a live picture for a switcher input that is not in sources, such as a stage display). Routing: mixNames (what each M/E is for, from M/E 1), screens ([{name, aux: [numbers from 1], note, volunteer, pinned (a small preview in the top bar)}]), routes (volunteer routing buttons: [{label, set: [{aux, source}]}], source as an input number; M/E 1 program is 10010, M/E 2 program 10020); each one given replaces that whole field. Read get_config first and send back the edited field.",
              ["config": ["type": "object", "description": "Fields to replace, in the config file's format."]], required: ["config"]),
         tool("show_window", "Show a view of Churchfront Video's window on screen: operator (the booth screen, also called main), or a page of the Engineer view: scan (stage scan), routing, switcher (the full switcher), setup or status.", ["window": choice("Which view or page.", ["operator", "main", "scan", "routing", "switcher", "setup", "status"])], required: ["window"]),
 
@@ -63,8 +63,19 @@ enum ControlTools {
         tool("camera_zoom", "Zoom a camera for a short time, then stop. Speed -1 (wide) to 1 (tight).",
              ["camera": camera, "speed": num("-1 (wide) to 1 (tight)."), "duration_ms": int("50 to 5000 ms. Default 500."), "allow_live": allowLive], required: ["speed"]),
         tool("camera_stop", "Stop any pan, tilt and zoom on a camera.", ["camera": camera]),
-        tool("camera_focus", "Focus a camera: once (like the Focus button: a Canon's own one-shot autofocus; a VISCA camera such as a PTZOptics is focused from its picture, sweeping the lens for about 12 seconds and leaving it in manual focus, so use it on a camera that isn't Live), auto, or manual.",
-             ["camera": camera, "mode": choice("Focus mode.", ["once", "auto", "manual"]), "allow_live": allowLive], required: ["mode"]),
+        tool("camera_focus", "Focus a camera: once (like the Focus button: a Canon's own one-shot autofocus; a VISCA camera such as a PTZOptics is focused from its picture, running the lens through focus for a few seconds (never more than 12) and leaving it in manual focus, after which its focus follows its zoom, so use it on a camera that isn't Live), auto, manual, or near and far: turn the focus by hand a little, like the focus wheel (VISCA cameras only; leaves manual focus).",
+             ["camera": camera, "mode": choice("Focus mode.", ["once", "auto", "manual", "near", "far"]),
+              "steps": int("For near and far: how far, 1 to 20 (each about a sixty-fourth of the lens's range). Default 2."),
+              "allow_live": allowLive], required: ["mode"]),
+        tool("auto_switch", "Auto switching on the volunteer's M/E. off: switch by hand. suggest: Churchfront Video lines up a shot on Next and moves the other cameras to fresh saved shots or presets, one at a time; the volunteer takes the ones they like, and a shot not taken within hold_seconds is swapped for another. auto: the same, and it takes each shot itself with a fade after a length picked between shortest_seconds and longest_seconds. Never moves the camera on Live or a camera that's tracking someone. Turning on auto changes what's on Live by itself: only when the person asks for it.",
+             ["mode": choice("Off, suggest or auto.", ["off", "suggest", "auto"]),
+              "hold_seconds": num("Suggest: seconds a shot waits on Next before another is swapped in, 3 to 60. Default 8."),
+              "shortest_seconds": num("Auto: the shortest a shot stays Live, 3 to 120. Default 7."),
+              "longest_seconds": num("Auto: the longest a shot stays Live, 3 to 300. Default 15.")]),
+        tool("study_camera_motion", "Record how a camera moves while something else steers it (its own people tracking, a volunteer, or Churchfront Video's tracking): reads its position back to back, as fast as it answers, and finds the person in every picture, for up to 5 minutes, then answers with a summary and writes everything to ~/Library/Logs/CueVideo/motion-study.csv (time in seconds; position rows: pan, tilt, zoom in the camera's own counts; picture rows: the biggest person's eye position, 0 to 1 from the top left, and torso width as a share of the frame). Never moves the camera itself, unless own_tracking turns the camera's own tracking on or off first (OBSBOT Tail 2, over VISCA). Not while Churchfront Video is tracking on that camera.",
+             ["camera": camera, "seconds": int("How long to record, 5 to 300. Default 60."),
+              "own_tracking": bool("Turn the camera's own people tracking on (true) or off (false) before recording. Leave out to leave it as it is."),
+              "allow_live": allowLive]),
         tool("get_routing", "Video routing in plain words: what each M/E mix is for and shows, every aux output with the screen it feeds, its wiring note and the picture it gets now, and the volunteer routing buttons (lit or not)."),
         tool("route_screen", "Send a picture to a screen (all of its linked aux outputs) or to one aux. Changes what that screen shows right away. Screens hidden from volunteers (encoders, recorders, patch bay feeds) need allow_hidden: true; confirm with the person first, since one may feed the live stream.",
              ["screen": any("Screen name, or aux number (from 1)."), "source": any("Input number or name, a mix name (such as Live stream or Side screens), or M/E 1 / M/E 2 (their program). Add 'preview' for an M/E's preview."),
@@ -103,6 +114,15 @@ enum ControlTools {
              ["from": any("The camera to copy from (name, IP or input)."), "to": ["type": "array", "items": ["type": ["string", "integer"]], "description": "Cameras to change. Leave out for all the others."],
               "settings": ["type": "array", "items": ["type": "string", "enum": ["gain", "shutter", "iris", "white_balance"]], "description": "Which settings to copy. Leave out for all four."],
               "allow_live": allowLive], required: ["from"]),
+        tool("auto_match_cameras", "Match cameras' color and brightness to a reference camera by their pictures, not just their settings: measures each camera's picture against the reference's, steps its color temperature toward the same red÷green and blue÷green, and its iris (then gain) toward the same brightness, for up to 8 rounds (about 20 to 40 seconds). Before changing anything it saves each camera's gain, shutter, iris and white balance; restore_camera_settings puts them back exactly. A camera whose settings can't be put back exactly (auto exposure, a white balance mode Churchfront Video can't set, settings it can't read) has that part left alone. Never changes the reference. Cameras on Live are skipped, and a camera that goes Live during the match is left as it is, unless allow_live is true. Point every camera at the same person, under service light, first: when a camera and the reference both see a face it compares the skin on the largest face in each (so the background doesn't sway it), otherwise whole pictures. Each result says which it compared.",
+             ["reference": any("The camera to match the others to (name, IP or input)."),
+              "cameras": ["type": "array", "items": ["type": ["string", "integer"]], "description": "Cameras to match. Leave out for every other camera with a picture."],
+              "match": ["type": "array", "items": ["type": "string", "enum": ["color", "brightness"]], "description": "What to match. Leave out for both."],
+              "allow_live": allowLive], required: ["reference"]),
+        tool("restore_camera_settings", "The settings saved before auto_match_cameras changed anything. show lists them. restore puts the cameras back (all, or the ones named), then reads each back and checks it; a camera's saved settings are kept until it reads back exactly as saved. keep forgets them, keeping the match: only when the person says the match is how they want it. Matching again never overwrites what's saved, so restore always goes back to before the first match. Cameras on Live are not restored unless allow_live is true.",
+             ["action": choice("Default show.", ["show", "restore", "keep"]),
+              "cameras": ["type": "array", "items": ["type": ["string", "integer"]], "description": "Cameras to restore or keep. Leave out for all saved."],
+              "allow_live": allowLive]),
         tool("recall_shot", "Recall a shot saved in Churchfront Video: move to its position, or set its exposure.",
              ["camera": camera, "shot": str("The shot's name."), "allow_live": allowLive], required: ["shot"]),
         tool("save_shot", "Save the camera as it is now as a Churchfront Video shot: its position (pan, tilt, zoom, the default) or its exposure (gain, shutter, iris).",
@@ -185,8 +205,8 @@ enum ControlTools {
         case "fade_to_black": let m = try me(a); atem.fadeToBlack(me: m); done(ok("Fade to black on M/E \(m + 1)"))
         case "set_key_button":
             let label = (a["button"] as? String ?? "").lowercased()
-            guard let k = store.config.keys.first(where: { $0.label.lowercased() == label }) else {
-                throw fail("No key button called that. Buttons: \(store.config.keys.map(\.label).joined(separator: ", ")).")
+            guard let k = store.keyButtons(s).first(where: { $0.label.lowercased() == label }) else {
+                throw fail("No key button called that. Buttons: \(store.keyButtons(s).map(\.label).joined(separator: ", ")).")
             }
             let want = a["on"] as? Bool ?? !k.isOn(s)
             if want != k.isOn(s) { k.toggle(atem) }
@@ -221,6 +241,35 @@ enum ControlTools {
             let c = try cam(a, changing: false)
             AutoTracker.shared.stop(c.id)
             ptz.stopDrive(camera: c.id); ptz.zoom(0, camera: c.id); done(ok("Stopped \(c.name)"))
+        case "auto_switch":
+            let auto = AutoSwitch.shared
+            var st = auto.settings
+            func number(_ k: String) -> Double? { (a[k] as? NSNumber)?.doubleValue }
+            if let h = number("hold_seconds") { st.hold = max(3, min(60, h)) }
+            if let lo = number("shortest_seconds") { st.shortest = max(3, min(120, lo)) }
+            if let hi = number("longest_seconds") { st.longest = max(3, min(300, hi)) }
+            if st.longest < st.shortest { st.longest = st.shortest }
+            if st != auto.settings { auto.settings = st }
+            if let m = a["mode"] as? String {
+                guard let mode = DirectorMode(rawValue: m) else { throw fail("mode is off, suggest or auto.") }
+                auto.mode = mode
+            }
+            done(ok("Auto switching is \(auto.mode.rawValue)", ["hold_seconds": st.hold, "shortest_seconds": st.shortest, "longest_seconds": st.longest]))
+        case "study_camera_motion":
+            let own = a["own_tracking"] as? Bool
+            let c = try cam(a, changing: own != nil)
+            guard AutoTracker.shared.sessions[c.id] == nil else { throw fail("Churchfront Video is tracking on \(c.name). Stop that first, or study it while it tracks with the tracking log.") }
+            let secs = Double(max(5, min(300, intValue(a["seconds"]) ?? 60)))
+            MotionStudy.shared.record(c, seconds: secs, ownTracking: own, ptz: ptz) { r in
+                switch r {
+                case .failure(let e): done(["error": e.localizedDescription])
+                case .success(let s):
+                    done(ok("Recorded \(c.name) for \(Int(s.seconds)) seconds", [
+                        "file": s.file.path, "position_reads": s.positions, "pictures": s.pictures,
+                        "pictures_with_person": s.withPerson, "motion": s.lines]))
+                }
+            }
+            return
         case "camera_focus":
             let c = try cam(a, changing: true)
             switch a["mode"] as? String {
@@ -230,7 +279,16 @@ enum ControlTools {
                 return
             case "auto": ptz.autoFocus(true, camera: c.id)
             case "manual": ptz.autoFocus(false, camera: c.id)
-            default: throw fail("mode is once, auto or manual.")
+            case let m? where m == "near" || m == "far":
+                guard ptz.focusesFromPicture(c.id) else { throw fail("\(c.name) focuses itself: use once or auto.") }
+                let steps = max(1, min(20, intValue(a["steps"]) ?? 2)) * (m == "near" ? 1 : -1)
+                ptz.readFocus(camera: c.id) { f in
+                    guard let f else { done(["error": "\(c.name) didn't say where its focus is."]); return }
+                    ptz.setFocus(Int(FocusRing.next(Double(f), Double(steps * 128))), camera: c.id)
+                    done(ok("Focused \(c.name) \(abs(steps)) \(m == "near" ? "nearer" : "farther")"))
+                }
+                return
+            default: throw fail("mode is once, auto, manual, near or far.")
             }
             done(ok("Focus \(a["mode"] as? String ?? "") on \(c.name)"))
         case "get_routing":
@@ -413,6 +471,45 @@ enum ControlTools {
             }
             done(ok("Matched \(changed.count) camera\(changed.count == 1 ? "" : "s") to \(src.name)",
                     ["source": expo(x), "changed": changed, "skipped": skipped]))
+        case "auto_match_cameras":
+            let ref = try cam(["camera": a["reference"] as Any], changing: false)
+            let targets: [UUID]? = try (a["cameras"] as? [Any]).map { list in try list.map { try cam(["camera": $0], changing: false).id } }
+            let want = Set((a["match"] as? [String]) ?? ["color", "brightness"])
+            guard !want.isEmpty else { throw fail("match needs color, brightness or both.") }
+            let allow = a["allow_live"] as? Bool == true
+            Task { @MainActor in
+                let run = CameraMatchRun.shared
+                guard !run.running, !run.restoring else { done(["error": "A match or restore is already running."]); return }
+                let r = await run.match(reference: ref.id, targets: targets, color: want.contains("color"), exposure: want.contains("brightness"), allowLive: allow)
+                done(ok(run.status, ["reference": ref.name, "cameras": r.map(\.json),
+                                     "saved_before_match": CameraSettingsBackup.shared.entries.map { ["camera": $0.name, "settings": $0.summary] }]))
+            }
+        case "restore_camera_settings":
+            let action = (a["action"] as? String) ?? "show"
+            let ids: [UUID]? = try (a["cameras"] as? [Any]).map { list in try list.map { try cam(["camera": $0], changing: false).id } }
+            let allow = a["allow_live"] as? Bool == true
+            let saved = CameraSettingsBackup.shared.entries.filter { ids?.contains($0.cameraID) ?? true }
+            func list() -> [[String: Any]] {
+                CameraSettingsBackup.shared.entries.map { ["camera": $0.name, "settings": $0.summary, "saved": ISO8601DateFormatter().string(from: $0.saved)] }
+            }
+            switch action {
+            case "show": done(["saved": list(), "file": CameraSettingsBackup.shared.url.path])
+            case "keep":
+                guard !saved.isEmpty else { throw fail("Nothing saved for those cameras.") }
+                Task { @MainActor in
+                    do { try CameraMatchRun.shared.keep(ids.map(Set.init)); done(ok("Forgot the saved settings for \(saved.map(\.name).joined(separator: ", "))", ["saved": list()])) }
+                    catch { done(["error": "Couldn't update the saved settings: \(error.localizedDescription)"]) }
+                }
+            case "restore":
+                guard !saved.isEmpty else { throw fail("Nothing saved to restore. Saved settings: \(list().isEmpty ? "none" : "\(list())").") }
+                Task { @MainActor in
+                    let run = CameraMatchRun.shared
+                    guard !run.running, !run.restoring else { done(["error": "A match or restore is already running."]); return }
+                    let r = await run.restore(ids, allowLive: allow)
+                    done(ok(run.status, ["cameras": r.map(\.json), "still_saved": list()]))
+                }
+            default: throw fail("action is show, restore or keep.")
+            }
         case "recall_shot":
             let c = try cam(a, changing: true), sh = try shot(c, a["shot"])
             ptz.go(to: sh, camera: c.id); done(ok("\(c.name): \(sh.name)"))
@@ -712,7 +809,7 @@ enum ControlTools {
                 "picture": Self.pictureInfo(c, store),
                 "tracking": AutoTracker.shared.sessions[c.id].map { t -> Any in
                     ["state": t.phase.rawValue, "framing": t.size.rawValue, "picture_is": t.seen?.rawValue ?? "unknown", "person": t.person ?? ""]
-                } ?? false,
+                } ?? (AutoTracker.shared.ownTracking.contains(c.id) ? ["state": "the camera's own tracking"] as Any : false),
             ]
             if let x {
                 d["exposure"] = expo(x.value, level: x.gainIsLevel).merging([
@@ -725,6 +822,9 @@ enum ControlTools {
             return d
         }
         return [
+            "auto_switch": ["mode": AutoSwitch.shared.mode.rawValue, "doing": AutoSwitch.shared.note,
+                            "hold_seconds": AutoSwitch.shared.settings.hold,
+                            "shortest_seconds": AutoSwitch.shared.settings.shortest, "longest_seconds": AutoSwitch.shared.settings.longest],
             "switcher": [
                 "connection": link, "host": atem.host, "model": s.product, "protocol": s.version,
                 "volunteer_me": booth.me + 1, "mes": mes, "dsks": dsks,
@@ -737,7 +837,7 @@ enum ControlTools {
             ] as [String: Any],
             "volunteer": [
                 "sources": store.volunteerSources(s).map { ["input": $0.input, "label": store.label($0.input, s)] },
-                "key_buttons": store.config.keys.map { ["label": $0.label, "target": $0.target, "on_air": $0.isOn(s)] },
+                "key_buttons": store.keyButtons(s).map { ["label": $0.label, "target": $0.target, "on_air": $0.isOn(s)] },
             ] as [String: Any],
             "ndi_previews": (store.config.sources.compactMap { src -> [String: Any]? in
                 guard let n = src.ndi else { return nil }

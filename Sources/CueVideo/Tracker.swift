@@ -145,8 +145,10 @@ final class AutoTracker: ObservableObject {
         var framedEyeLine: Double?
         /// While reframing to a new eye line: which way the eyes have to go (1 up, -1 down).
         var reframeY: Double?
-        /// When each axis last stopped, and which way it had been going (VISCA reversal hold).
-        var panStop: (at: Date, dir: Double)?, tiltStop: (at: Date, dir: Double)?
+        /// VISCA cameras: pan and tilt each nudge, drive or stay still (see VISCAAxis), and the
+        /// nudge ends already timed to stop.
+        var panAxis = VISCAAxis(tilt: false), tiltAxis = VISCAAxis(tilt: true)
+        var nudgeEnds: Set<Date> = []
         var imgVX = 0.0, imgVY = 0.0         // the person's motion in the picture, frames a second
         var moveX = 0.0, moveY = 0.0         // their real motion (right and up), frames a second
         var polling = false
@@ -162,6 +164,9 @@ final class AutoTracker: ObservableObject {
         var zoomWrongSince: Date?
         var zoomEnded = Date.distantPast
         var zoomDir = 0
+        /// The last few unsmoothed head scales: zooming stops on these, since the smoothed
+        /// scale runs most of a second behind and let each zoom overshoot.
+        var rawScales: [Double] = []
         /// For the first moments, the size to hold follows the (smoothed) size they're at.
         var holdLearnUntil = Date.distantPast
         /// Walking: the direction they've been clearly moving, and since when.
@@ -193,6 +198,9 @@ final class AutoTracker: ObservableObject {
     }
 
     @Published private(set) var sessions: [UUID: Session] = [:]
+    /// Cameras that follow people themselves (`ownTracking`) with their tracking on, as last
+    /// read from the camera. CueVideo only turns it on and off; the camera does the following.
+    @Published private(set) var ownTracking: Set<UUID> = []
 
     private var feeds: [UUID: AnyCancellable] = [:]
     private var cameras: [UUID: PTZCamera] = [:]
@@ -200,6 +208,10 @@ final class AutoTracker: ObservableObject {
     private var busy: Set<UUID> = []
     private var waiters: [UUID: [(String?) -> Void]] = [:]
     private var timer: Timer?
+    private var ownTrackingTimer: Timer?
+    /// When Track last turned each camera's own tracking on or off, so an answer already on
+    /// its way from before doesn't flip the button back.
+    private var ownToggled: [UUID: Date] = [:]
     // Concurrent, so cameras tracking at once each get their own frames looked at; `busy` keeps
     // one frame per camera in flight.
     private let vision = DispatchQueue(label: "cuevideo.tracker", qos: .userInitiated, attributes: .concurrent)
@@ -211,15 +223,34 @@ final class AutoTracker: ObservableObject {
 
     /// Hooks the tracker to the camera controls. Called once at launch.
     func attach() {
-        ptz.onManualMove = { [weak self] id in self?.stop(id) }
+        // A camera tracking on its own is left to it: moving it by hand doesn't turn its tracking off.
+        ptz.onManualMove = { [weak self] id in
+            guard let self, !self.ownTracking.contains(id) else { return }
+            self.stop(id)
+        }
         ptz.onManualZoom = { [weak self] id in self?.manualZoom(id) }
+        // Its tracking can also be turned on and off from elsewhere (the camera's own app or a
+        // Stream Deck), so read it every few seconds.
+        readOwnTracking()
+        ownTrackingTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.readOwnTracking() }
         ptz.onDriveTiming = { [weak self] id, t in self?.sessions[id]?.lastDrive = t }
     }
 
     /// Cameras driven over VISCA, whose motion tracking works out from what it sent.
     private func isVISCA(_ id: UUID) -> Bool { (cameras[id]?.proto ?? .canonXC) != .canonXC }
 
-    func isTracking(_ id: UUID) -> Bool { sessions[id] != nil }
+    private func readOwnTracking() {
+        for c in ptz.cameras where c.ownTracking {
+            let asked = Date()
+            ptz.readOwnTracking(camera: c.id) { [weak self] on in
+                guard let self, let on, asked > self.ownToggled[c.id] ?? .distantPast else { return }
+                if on { self.ownTracking.insert(c.id) } else { self.ownTracking.remove(c.id) }
+            }
+        }
+        ownTracking.formIntersection(ptz.cameras.filter(\.ownTracking).map(\.id))
+    }
+
+    func isTracking(_ id: UUID) -> Bool { sessions[id] != nil || ownTracking.contains(id) }
 
     /// Start following someone on a camera. `point` (0 to 1, top left) picks the person
     /// nearest it; without one, the person nearest the middle. `size` frames them as that
@@ -227,6 +258,22 @@ final class AutoTracker: ObservableObject {
     /// once someone is found, or the reason no one was.
     /// `person` follows someone labelled in the last stage scan, by name, wherever they are in the shot.
     func start(_ camera: PTZCamera, at point: CGPoint? = nil, size: ShotSize? = nil, person: String? = nil, done: ((String?) -> Void)? = nil) {
+        if camera.trackingOff {
+            done?("Tracking is switched off for \(camera.name) in Setup, Cameras.")
+            return
+        }
+        if camera.ownTracking {
+            // The camera picks who to follow itself, so a point, size or name can't be passed on.
+            if person != nil {
+                done?("\(camera.name) follows people with its own tracking, so it can't follow someone by name.")
+                return
+            }
+            ptz.setOwnTracking(true, camera: camera.id)
+            ownToggled[camera.id] = Date()
+            ownTracking.insert(camera.id)
+            done?(nil)
+            return
+        }
         stop(camera.id)
         guard let picture = CameraPicture.of(camera) else {
             done?("Auto tracking needs the camera's picture: set it (RTSP, NDI or a Canon's own preview) in Setup, Cameras.")
@@ -273,6 +320,11 @@ final class AutoTracker: ObservableObject {
     }
 
     func stop(_ id: UUID) {
+        if ownTracking.remove(id) != nil {
+            ptz.setOwnTracking(false, camera: id)
+            ownToggled[id] = Date()
+            return
+        }
         guard let s = sessions[id] else { return }
         sessions[id] = nil
         feeds[id] = nil
@@ -285,7 +337,7 @@ final class AutoTracker: ObservableObject {
         if sessions.isEmpty { timer?.invalidate(); timer = nil }
     }
 
-    func stopAll() { for id in sessions.keys { stop(id) } }
+    func stopAll() { for id in Set(sessions.keys).union(ownTracking) { stop(id) } }
 
     /// The volunteer (or Claude) zoomed: stop holding the old size for a moment, then hold the new one.
     private func manualZoom(_ id: UUID) {
@@ -456,7 +508,11 @@ final class AutoTracker: ObservableObject {
             s.phase = .following
             let o = s.eye ?? next.eye
             s.eye = CGPoint(x: o.x + (next.eye.x - o.x) * 0.5, y: o.y + (next.eye.y - o.y) * 0.4)
-            if let n = next.scale { s.scale = s.scale.map { $0 + (n - $0) * 0.08 } ?? n }
+            if let n = next.scale {
+                s.scale = s.scale.map { $0 + (n - $0) * 0.08 } ?? n
+                s.rawScales.append(n)
+                if s.rawScales.count > 5 { s.rawScales.removeFirst() }
+            }
             if let z = next.size { s.seen = z }
             steer(&s, next)
         } else {
@@ -514,7 +570,9 @@ final class AutoTracker: ObservableObject {
         let k = config.trackSpeed
         let fovX = s.fov, fovY = s.fov * 9 / 16
         let tune = config.trackTuning
-        let latency = tune.latency ?? 0.45     // the preview picture (and Vision) run about this far behind
+        // The preview picture (and Vision) run about this far behind: the camera's own figure,
+        // else the tracking setting.
+        let latency = cameras[s.camera]?.pictureDelay ?? tune.latency ?? 0.45
 
         // How fast they're really moving: their motion in the picture plus the camera's own
         // motion at the time that picture was taken. In frames a second, right and up.
@@ -590,8 +648,11 @@ final class AutoTracker: ObservableObject {
             return speed * a * a * (3 - 2 * a)   // eased in and out
         }
         let walkMin = tune.walkThreshold ?? 0.12
-        let walkVX = walking(s.moveX, &s.walkW, &s.walkSpeed, walkMin, toward: bodyDir, outrun: outrunX)
-        let walkVY = walking(s.moveY, &s.walkWY, &s.walkSpeedY, walkMin * 1.25, toward: 0, outrun: outrunY)
+        let viscaCam = isVISCA(s.camera)
+        let walkMinX = viscaCam ? Self.viscaWalkThreshold(walkMin, slowest: VISCAUnits.ptzOptics.panSpeeds.first ?? 0, gain: s.gainPan, fov: fovX) : walkMin
+        let walkMinY = viscaCam ? Self.viscaWalkThreshold(walkMin * 1.25, slowest: VISCAUnits.ptzOptics.tiltSpeeds.first ?? 0, gain: s.gainTilt, fov: fovY) : walkMin * 1.25
+        let walkVX = walking(s.moveX, &s.walkW, &s.walkSpeed, walkMinX, toward: bodyDir, outrun: outrunX)
+        let walkVY = walking(s.moveY, &s.walkWY, &s.walkSpeedY, walkMinY, toward: 0, outrun: outrunY)
         let walkingX = abs(s.walkW) > 0.3, walkingY = abs(s.walkWY) > 0.3
         let relX = s.imgVX, relY = -s.imgVY
 
@@ -654,34 +715,32 @@ final class AutoTracker: ObservableObject {
         var pan = units(rx, fovX, s.gainPan, s.panning)
         var tilt = units(ry, fovY, s.gainTilt, s.tilting)
         if visca {
-            // The step the camera will really run, so what's logged and fed back is real.
-            // While correcting, anything above nothing is at least the slowest step; settling,
-            // under half the slowest is a stop.
-            let u = VISCAUnits.ptzOptics
-            func real(_ v: Double, tilt: Bool, moving: Bool) -> Double {
-                guard v != 0 else { return 0 }
-                return (v < 0 ? -1 : 1) * u.step(v / 100, tilt: tilt, atLeastSlowest: moving).rate * 100
+            // Nudges of a known size while they stand, a ramped drive while they walk (see VISCAAxis).
+            func input(_ e: Double, _ eP: Double, _ walking: Bool, _ walkV: Double, _ edge: Double, _ dead: Double,
+                       _ fov: Double, _ gain: Double, enabled: Bool) -> VISCAAxis.Input {
+                VISCAAxis.Input(now: now, error: e, predicted: eP, walking: walking, walkSpeed: walkV, urgency: edge,
+                                dead: dead, fov: fov, gain: gain, dt: dtFrame, latency: latency, speed: k,
+                                correction: tune.correction ?? 1.2, enabled: enabled)
             }
-            pan = real(pan, tilt: false, moving: s.panning)
-            tilt = real(tilt, tilt: true, moving: s.tilting)
-            // Never straight from one way to the other: the slowest step is quick on a tight
-            // shot, so tiny corrections flipping direction swung the shot back and forth. Stop
-            // first, and turn back only after 0.4 s if it's still needed (or at the frame's edge).
-            func hold(_ v: Double, _ sent: Double, _ stop: inout (at: Date, dir: Double)?) -> Double {
-                if sent != 0, v * sent < 0 { stop = (now, sent); return 0 }
-                if sent != 0, v == 0 { stop = (now, sent) }
-                if sent == 0, v != 0, let st = stop, v * st.dir < 0, now.timeIntervalSince(st.at) < 0.4, urgency < 0.5 { return 0 }
-                return v
-            }
-            pan = hold(pan, s.sentPan, &s.panStop)
-            tilt = hold(tilt, s.sentTilt, &s.tiltStop)
+            var panIn = input(ex, exP, walkingX, walkVX, urgency, size.deadX, fovX, s.gainPan, enabled: true)
+            panIn.drift = s.moveX
+            pan = s.panAxis.next(panIn)
+            // A new headroom is followed however small the change (see reframeY).
+            let tiltDead = s.reframeY != nil ? 0.012 : size.deadY
+            var tiltIn = input(ey, eyP, walkingY, walkVY, 0, tiltDead, fovY, s.gainTilt, enabled: tiltOn)
+            tiltIn.drift = s.moveY
+            tilt = s.tiltAxis.next(tiltIn)
+            timeNudgeEnds(&s)
         }
         let d = s.lastDrive
-        TrackLog.shared.write(String(format: "%.3f,%@,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.0f,%.0f,%.2f,%d,%.3f,%.3f,%d,%.2f,%.2f,%.3f,%.1f,%.1f,%d",
+        TrackLog.shared.write(String(format: "%.3f,%@,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.3f,%.2f,%.2f,%.0f,%.0f,%.2f,%d,%.3f,%.3f,%d,%.2f,%.2f,%.3f,%.1f,%.1f,%d,%@,%@,%@,%.3f,%.3f,%.3f,%.2f,%d,%d",
             now.timeIntervalSince1970, cameras[s.camera]?.name ?? "?", eye.x, ex, ey, s.imgVX, s.moveX, camX, rx,
             s.fov, s.gainPan, pan, tilt, urgency, s.panning ? 1 : 0, box.minX, box.maxX,
             bodyDir, person.shoulderSpan.flatMap { sp in s.squareSpan.map { sp / max($0, 0.001) } } ?? -1, s.walkW,
-            d?.sent.timeIntervalSince1970 ?? 0, d?.sendMs ?? -1, d?.ackMs ?? -1, d?.dropped ?? 0))
+            d?.sent.timeIntervalSince1970 ?? 0, d?.sendMs ?? -1, d?.ackMs ?? -1, d?.dropped ?? 0,
+            visca ? s.panAxis.mode.rawValue : "-", visca ? s.tiltAxis.mode.rawValue : "-",
+            size.rawValue, s.holdScale ?? -1, s.scale ?? -1, person.scale ?? -1, s.sentZoom,
+            person.hipsInShot ? 1 : 0, s.zooming ? 1 : 0))
 
         // Hold the shot size as they come nearer or move away, calmly: only when the size has
         // been clearly wrong (over about a third) for 1.5 s, slowly, with a rest of 2 s after
@@ -691,11 +750,18 @@ final class AutoTracker: ObservableObject {
         if config.trackZoom, s.manualZoomAt == nil, let hold = s.holdScale, let sc = s.scale, person.scale != nil {
             let r = log(hold / sc)             // positive: they look too small, zoom in
             let dir = r > 0 ? 1 : -1
+            // What the picture shows now (the middle of the last few frames, unsmoothed).
+            let rawNow = s.rawScales.isEmpty ? sc : s.rawScales.sorted()[s.rawScales.count / 2]
+            let rNow = log(hold / rawNow)
+            // Too close is corrected sooner than too wide: a waist shot asked for must not
+            // settle as a shoulders-up one (it did, at River Run, 2026-12-20).
+            let threshold = r < 0 ? min(0.2, tune.zoomThreshold ?? 0.3) : (tune.zoomThreshold ?? 0.3)
             if s.zooming {
-                if abs(r) < 0.08 || (dir != s.zoomDir) {
+                // Stop on the picture as it is now, a little early, so it doesn't coast past.
+                if abs(rNow) < 0.12 || (rNow > 0 ? 1 : -1) != s.zoomDir {
                     s.zooming = false; s.zoomEnded = now; s.zoomWrongSince = nil
                 }
-            } else if abs(r) > (tune.zoomThreshold ?? 0.3) {
+            } else if abs(r) > threshold {
                 if s.zoomWrongSince == nil { s.zoomWrongSince = now }
                 let settled = now.timeIntervalSince(s.zoomEnded) > 2
                 let reversing = dir != s.zoomDir && now.timeIntervalSince(s.zoomEnded) < 5
@@ -706,7 +772,7 @@ final class AutoTracker: ObservableObject {
                 s.zoomWrongSince = nil
             }
             if s.zooming {
-                let v = min(0.45, max(0.04, abs(r) * 0.3))  // faster when far off, gentle near the size
+                let v = min(0.3, max(0.04, abs(rNow) * 0.3))  // faster when far off, gentle near the size
                 zoom = ((r > 0 ? v : -v) * 50).rounded() / 50
             }
         } else if s.zooming {
@@ -728,6 +794,18 @@ final class AutoTracker: ObservableObject {
     static func bodyTurn(facing: Int, span: Double?, square: Double?) -> Int {
         guard facing != 0, let span, let square, square > 0 else { return 0 }
         return span < square * 0.7 ? facing : 0
+    }
+
+    /// How fast someone has to be moving (frames a second) to count as walking with a VISCA
+    /// camera: the usual threshold, or three quarters of the camera's slowest step at this angle
+    /// of view, whichever is more. On a tight shot the slowest step crosses a third of the frame
+    /// a second, so the camera can't follow slower than that; it can only nudge them back to
+    /// the mark. And a small misjudgment of its own speed (the zoom table's angle of view
+    /// against the real one) made a person standing still look like they were walking the way
+    /// it panned, which kept it panning.
+    static func viscaWalkThreshold(_ base: Double, slowest: Double, gain: Double, fov: Double) -> Double {
+        guard fov > 0 else { return base }
+        return max(base, slowest * gain / fov * 0.75)
     }
 
     /// How sure we are someone is walking, -1 to 1 (the sign is the direction), after one
@@ -775,7 +853,24 @@ final class AutoTracker: ObservableObject {
 
     private func hold(_ s: inout Session) {
         s.panning = false; s.tilting = false; s.zooming = false
+        s.panAxis.reset(); s.tiltAxis.reset()
         send(&s, 0, 0, 0)
+    }
+
+    /// Stops each VISCA nudge on time: when it's due, the axis goes still and the camera is told.
+    private func timeNudgeEnds(_ s: inout Session) {
+        let id = s.camera
+        for until in [s.panAxis.nudge?.until, s.tiltAxis.nudge?.until].compactMap({ $0 }) where !s.nudgeEnds.contains(until) {
+            s.nudgeEnds.insert(until)
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0, until.timeIntervalSinceNow)) { [weak self] in
+                guard let self, var s = self.sessions[id] else { return }
+                s.nudgeEnds.remove(until)
+                let now = Date()
+                let pan = s.panAxis.endNudge(at: now), tilt = s.tiltAxis.endNudge(at: now)
+                self.send(&s, pan, tilt, s.sentZoom)
+                self.sessions[id] = s
+            }
+        }
     }
 
     private func send(_ s: inout Session, _ pan: Double, _ tilt: Double, _ zoom: Double) {
@@ -797,6 +892,8 @@ final class AutoTracker: ObservableObject {
     /// Stops a camera whose picture has stopped coming in, so it never drifts on old frames.
     private func tick() {
         let now = Date()
+        // Tracking switched off in Setup while it ran: stop now.
+        for id in Set(sessions.keys).union(ownTracking) where ptz.cameras.first(where: { $0.id == id })?.trackingOff == true { stop(id) }
         for id in sessions.keys { if isVISCA(id) { readZoom(id) } else { poll(id) } }
         for (id, var s) in sessions where now.timeIntervalSince(s.lastFrame) > 0.6 && (s.sentPan != 0 || s.sentTilt != 0 || s.sentZoom != 0) {
             hold(&s)
@@ -919,7 +1016,7 @@ final class TrackLog {
             // drive_out_time: when the latest acknowledged drive command went onto the socket;
             // drive_queue_ms from asking to sending it; drive_ack_ms from sending to the camera's
             // acknowledgement (-1: none came); drives_replaced: older speeds it replaced unsent.
-            let head = "time,camera,eye_x,err_x,err_y,picture_vx,person_vx,camera_vx_then,want_vx,fov_deg,pan_gain,pan_sent,tilt_sent,edge_urgency,panning,box_min_x,box_max_x,body_turn,shoulder_share,walk_sure,drive_out_time,drive_queue_ms,drive_ack_ms,drives_replaced\n"
+            let head = "time,camera,eye_x,err_x,err_y,picture_vx,person_vx,camera_vx_then,want_vx,fov_deg,pan_gain,pan_sent,tilt_sent,edge_urgency,panning,box_min_x,box_max_x,body_turn,shoulder_share,walk_sure,drive_out_time,drive_queue_ms,drive_ack_ms,drives_replaced,pan_mode,tilt_mode,size,hold_scale,scale_smoothed,scale_now,zoom_sent,hips_in_shot,zooming\n"
             FileManager.default.createFile(atPath: url.path, contents: Data(head.utf8))
             handle = try? FileHandle(forWritingTo: url)
             handle?.seekToEndOfFile()

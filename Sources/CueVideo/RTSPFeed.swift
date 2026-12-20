@@ -143,9 +143,12 @@ final class RTSPFeed: ObservableObject, @unchecked Sendable {
     }
 
     /// New pictures as CGImages, about 15 a second, on the main thread: what auto tracking watches.
-    var images: AnyPublisher<CGImage, Never> {
+    var images: AnyPublisher<CGImage, Never> { images(rate: 15) }
+
+    /// Every new picture, checked for `rate` times a second (focusing wants every one).
+    func images(rate: Double) -> AnyPublisher<CGImage, Never> {
         var last: UInt64 = 0
-        return Timer.publish(every: 1.0 / 15, on: .main, in: .common).autoconnect()
+        return Timer.publish(every: 1.0 / rate, on: .main, in: .common).autoconnect()
             .compactMap { [weak self] _ -> CGImage? in
                 guard let self, self.live, let (pb, n) = self.latest(after: last) else { return nil }
                 last = n

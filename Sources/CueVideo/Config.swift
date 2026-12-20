@@ -134,6 +134,10 @@ struct RouteButton: Codable, Hashable, Identifiable {
 ///
 /// `ndi` names an NDI source exactly as it appears on the network (Setup lists them).
 /// `proto` is canonXC (Canon HTTP), sonyUDP (VISCA over IP, UDP 52381) or rawTCP (VISCA over TCP 5678).
+/// `"trackingOff": true` on a camera switches tracking off for it (no Track button, and auto
+/// switching never follows anyone with it).
+/// `"ownTracking": true` on a camera that follows people itself (OBSBOT Tail 2): Track turns
+/// the camera's own tracking on and off instead of CueVideo following from its picture.
 struct CueConfig: Codable, Equatable {
     var atemHost = ""
     /// The M/E the volunteer runs, counted from 1 as on the switcher.
@@ -250,10 +254,51 @@ final class ConfigStore: ObservableObject {
         apply()
     }
 
-    /// Sources for the volunteer's row: the configured ones, or every camera input until it's set up.
+    /// Sources for the volunteer's row: the configured ones, or until that's set up, every
+    /// camera input plus every other switcher input that has been given a name (such as CG
+    /// and lower thirds), in input order.
     func volunteerSources(_ state: ATEMState) -> [VolunteerSource] {
         if !config.sources.isEmpty { return config.sources }
-        return config.cameras.compactMap(\.atemInput).map { VolunteerSource(input: $0) }
+        return Self.defaultSources(cameras: Set(config.cameras.compactMap(\.atemInput)), state)
+    }
+
+    static func defaultSources(cameras: Set<Int>, _ state: ATEMState) -> [VolunteerSource] {
+        let named = state.inputs.values.filter { i in
+            guard (1...999).contains(i.id), !cameras.contains(i.id) else { return false }
+            return !isUnnamed(i)
+        }.map(\.id)
+        return cameras.union(named).sorted().map { VolunteerSource(input: $0) }
+    }
+
+    /// An input left with no real name: blank, "NONE", or the switcher's own "Input 7" / "Camera 7".
+    static func isUnnamed(_ i: ATEMInput) -> Bool {
+        let n = i.long.trimmingCharacters(in: .whitespaces)
+        if n.isEmpty || n.uppercased() == "NONE" { return true }
+        return n.range(of: #"^(Input|Camera|Cam|HDMI|SDI) ?\d+$"#, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    /// The volunteer's key buttons: the configured ones, or until that's set up, one for each
+    /// downstream key and each upstream key on the volunteer's M/E that has a fill set (not
+    /// black), named by the fill's short name (CG, LT).
+    func keyButtons(_ state: ATEMState) -> [KeyButton] {
+        if !config.keys.isEmpty { return config.keys }
+        return Self.defaultKeys(me: config.me, state)
+    }
+
+    static func defaultKeys(me: Int, _ s: ATEMState) -> [KeyButton] {
+        func name(_ input: Int) -> String {
+            guard let i = s.inputs[input] else { return "Input \(input)" }
+            let short = i.short.trimmingCharacters(in: .whitespaces)
+            return short.isEmpty ? i.long : short
+        }
+        var out: [KeyButton] = []
+        for (k, fill) in (s.keyFill[me - 1] ?? [:]).sorted(by: { $0.key < $1.key }) where fill != 0 {
+            out.append(KeyButton(label: name(fill), me: me, keyer: k + 1))
+        }
+        for (d, fill) in s.dskFill.sorted(by: { $0.key < $1.key }) where fill != 0 {
+            out.append(KeyButton(label: name(fill), dsk: d + 1))
+        }
+        return out
     }
 
     /// The NDI picture set for a source, if any.

@@ -6,6 +6,7 @@ import CueATEM
 /// control (center, under the tiles) and the take buttons. Everything else lives in Setup and the Full Switcher window.
 struct VolunteerView: View {
     @AppStorage("showExposure") private var showExposure = false
+    @AppStorage("showMatch") private var showMatch = false
     @EnvironmentObject var store: ConfigStore
     @EnvironmentObject var booth: Booth
     @EnvironmentObject var atem: ATEMClient
@@ -31,13 +32,18 @@ struct VolunteerView: View {
                     HStack(spacing: T.s2) {
                         NextCameraHeader()
                         Spacer()
-                        // Exposure for the camera on Next, shown when wanted, so the shot grid
-                        // gets the room the rest of the time.
-                        PillButton(title: "Exposure", icon: "camera.aperture", active: showExposure) { showExposure.toggle() }
-                            .help(showExposure ? "Hide exposure" : "Show gain, shutter, iris and white balance for the camera on Next")
+                        // Exposure for the camera on Next takes the place of the saved shots while
+                        // it's open, so neither is squeezed to unreadable buttons.
+                        PillButton(title: "Exposure", icon: "camera.aperture", active: showExposure) { showExposure.toggle(); if showExposure { showMatch = false } }
+                            .help(showExposure ? "Close exposure and show the saved shots again" : "Show gain, shutter, iris and white balance for the camera on Next, in place of the saved shots")
+                        PillButton(title: "Match color", icon: "paintpalette", active: showMatch) { showMatch.toggle(); if showMatch { showExposure = false } }
+                            .help(showMatch ? "Close Match color and show the saved shots again" : "Match the cameras' color and brightness to one camera, in place of the saved shots. Restore puts them back.")
                     }
-                    HStack(alignment: .top, spacing: T.s4) {
-                        if showExposure { ExposurePanel() }
+                    if showMatch {
+                        MatchCamerasCard(embedded: true).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else if showExposure {
+                        ExposurePanel().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    } else {
                         ShotDeck().frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
                 }
@@ -116,7 +122,7 @@ struct BusMonitor: View {
 
     var keyOverlays: [String] {
         let s = atem.state
-        let keys = store.config.keys.filter { k in
+        let keys = store.keyButtons(atem.state).filter { k in
             guard let n = k.ndi, !n.isEmpty, n != store.ndi(input) else { return false }
             guard k.dsk != nil || (k.me ?? 1) - 1 == booth.me else { return false }
             return title == "Live" ? k.isOn(s) : k.onNext(s)
@@ -128,7 +134,8 @@ struct BusMonitor: View {
     /// Clicking a person on Next follows them. On Live, a click only switches who an
     /// already-tracking camera follows, so a stray click can't start moving the live shot.
     func pick(_ camera: PTZCamera) -> ((CGPoint) -> Void)? {
-        guard title == "Next" || tracker.isTracking(camera.id) else { return nil }
+        // A camera tracking on its own picks who to follow itself.
+        guard !camera.ownTracking, title == "Next" || tracker.isTracking(camera.id) else { return nil }
         return { p in tracker.start(camera, at: p) }
     }
 
@@ -292,7 +299,8 @@ struct FramePanel: View {
                 ZoomRocker { ptz.zoom($0) }.frame(width: 44, height: 170)
                 VStack(alignment: .leading, spacing: T.s2) {
                     FocusButton().frame(width: 140)
-                    if let t = target { TrackButton(camera: t).frame(width: 140) }
+                    if let t = target, ptz.focusesFromPicture(t.id) { FocusWheel(camera: t).frame(width: 140) }
+                    if let t = target, !t.trackingOff { TrackButton(camera: t).frame(width: 140) }
                     if let t = target, !ptz.online.contains(t.id) {
                         Text("Not answering").font(.sans(11, .semibold)).foregroundStyle(T.warning)
                     } else if let t = target, !ptz.hasControl(t) {
@@ -639,6 +647,8 @@ struct TakePanel: View {
         let fading = s.inTransition[me] ?? false
         let black = s.ftbBlack[me] ?? false
         VStack(alignment: .leading, spacing: T.s3) {
+            // Auto switching: off, lining shots up for the volunteer, or taking them too.
+            AutoSwitchBar()
             // The two ways to take Next live, side by side and the same size.
             HStack(spacing: T.s2) {
                 Button { atem.auto(me: me) } label: {
@@ -682,7 +692,7 @@ struct TakePanel: View {
                 PanelButton(title: "BLACK", subtitle: black ? "IN BLACK" : (ftb ? "FADING" : "OFF"), lit: black || ftb ? T.program : nil,
                             width: 121, height: 48, titleSize: 14, blink: black) { atem.fadeToBlack(me: me) }
                     .help(black ? "Fade back up from black" : "Fade everything to black")
-                ForEach(store.config.keys) { k in
+                ForEach(store.keyButtons(s)) { k in
                     let on = k.isOn(s)
                     PanelButton(title: k.label.uppercased(), subtitle: on ? "ON AIR" : "OFF", lit: on ? T.program : nil,
                                 width: 121, height: 48, titleSize: 13) { k.toggle(atem) }
@@ -694,7 +704,8 @@ struct TakePanel: View {
 }
 
 /// Turns auto tracking on and off for the camera on Next. On, it follows the person nearest
-/// the middle; clicking someone on the Next picture follows them instead.
+/// the middle; clicking someone on the Next picture follows them instead. A camera that
+/// tracks on its own (`ownTracking`) has its own tracking turned on and off instead.
 struct TrackButton: View {
     let camera: PTZCamera
     @ObservedObject var tracker = AutoTracker.shared
@@ -702,8 +713,35 @@ struct TrackButton: View {
     @EnvironmentObject var store: ConfigStore
 
     var body: some View {
+        if camera.ownTracking { ownTracking } else { autoTracking }
+    }
+
+    /// A camera that follows people itself: Track turns its own tracking on and off.
+    var ownTracking: some View {
+        let on = tracker.ownTracking.contains(camera.id)
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                if on { tracker.stop(camera.id) } else { tracker.start(camera) }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "figure.walk").font(.system(size: 12, weight: .bold))
+                    LabelText(on ? "Tracking" : "Track", size: 11)
+                }
+                .foregroundStyle(on ? T.onAction : T.ink)
+                .frame(maxWidth: .infinity).frame(height: 30)
+                .contentShape(Rectangle())
+                .background(RoundedRectangle(cornerRadius: T.rSM).fill(on ? T.accent : Color.clear))
+                .overlay(RoundedRectangle(cornerRadius: T.rSM).stroke(on ? T.accent : T.lineStrong))
+            }
+            .buttonStyle(PressStyle())
+            .help(on ? "Turn off the camera's own tracking." : "Turn on the camera's own tracking. The camera picks who to follow.")
+            Text(on ? "The camera is following on its own" : "The camera tracks on its own").font(.sans(11)).foregroundStyle(T.inkSubtle)
+        }
+    }
+
+    var autoTracking: some View {
         let s = tracker.sessions[camera.id]
-        VStack(alignment: .leading, spacing: 4) {
+        return VStack(alignment: .leading, spacing: 4) {
             Button {
                 if s != nil { tracker.stop(camera.id) } else { tracker.start(camera) }
             } label: {

@@ -80,9 +80,19 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
     /// monitors use (main when left out).
     public var rtspTiles: RTSPStream?
     public var rtspMonitors: RTSPStream?
+    /// How late this camera's picture reaches CueVideo, in seconds, so auto tracking judges
+    /// where people are now. Left out: the tracking setting (0.45 s, a PTZOptics sub stream).
+    /// An OBSBOT Tail 2's main stream is about 0.2 s.
+    public var pictureDelay: Double?
+    /// The camera follows people itself (OBSBOT Tail 2). Track turns the camera's own
+    /// tracking on and off over VISCA instead of CueVideo following from its picture.
+    public var ownTracking = false
+    /// Tracking switched off for this camera in Setup: no Track button, and auto switching
+    /// doesn't frame people with it (River Run's PTZOptics, 2026-12-20).
+    public var trackingOff = false
     public init() {}
 
-    private enum Keys: String, CodingKey { case id, name, host, port, proto, atemInput, firstPreset, presetNames, shots, presetOrder, video, ndi, rtspMain, rtspSub, rtspTiles, rtspMonitors }
+    private enum Keys: String, CodingKey { case id, name, host, port, proto, atemInput, firstPreset, presetNames, shots, presetOrder, video, ndi, rtspMain, rtspSub, rtspTiles, rtspMonitors, pictureDelay, ownTracking, trackingOff }
 
     /// Lenient, so a camera can be written by hand (or by Claude) in the config file:
     /// only `host` is needed, everything else has a sensible default. The port follows
@@ -105,6 +115,9 @@ public struct PTZCamera: Codable, Identifiable, Hashable {
         rtspSub = try c.decodeIfPresent(String.self, forKey: .rtspSub)
         rtspTiles = try c.decodeIfPresent(RTSPStream.self, forKey: .rtspTiles)
         rtspMonitors = try c.decodeIfPresent(RTSPStream.self, forKey: .rtspMonitors)
+        pictureDelay = try c.decodeIfPresent(Double.self, forKey: .pictureDelay).map { max(0, min(2, $0)) }
+        ownTracking = try c.decodeIfPresent(Bool.self, forKey: .ownTracking) ?? false
+        trackingOff = try c.decodeIfPresent(Bool.self, forKey: .trackingOff) ?? false
     }
 
     /// The default RTSP address for a stream: rtsp://host:554/1 (main) or /2 (sub), as PTZOptics serves them.
@@ -340,6 +353,18 @@ protocol PTZLink: AnyObject {
     /// manual focus). Nil from readFocus when the camera can't say (Canon).
     func readFocus(_ done: @escaping (Int?) -> Void)
     func setFocus(_ position: Int)
+    /// A VISCA command as given (only VISCA cameras; others ignore it).
+    func sendRaw(_ bytes: [UInt8])
+    /// Turn the camera's own people tracking on or off (OBSBOT Tail 2).
+    func setOwnTracking(_ on: Bool)
+    /// Whether the camera's own tracking is on, or nil if it can't say.
+    func readOwnTracking(_ done: @escaping (Bool?) -> Void)
+    /// Only the focus position, for the focus wheel, which puts the camera in manual focus
+    /// once when a turn starts rather than with every step.
+    func moveFocus(_ position: Int)
+    /// Run the focus continuously: positive far, negative near, 1 to 8 for VISCA's speeds 0
+    /// to 7 (slowest about 30 focus units a second on a PTZOptics 30X); 0 stops.
+    func driveFocus(_ v: Int)
     /// Move straight to a saved position.
     func goTo(_ p: PTZPosition)
     /// Delete a preset stored on the camera itself. Calls back with nil when it worked, or why not.
@@ -357,6 +382,11 @@ extension PTZLink {
     func readZoom(_ done: @escaping (Int?) -> Void) { readPosition { done($0?.zoom) } }
     func readFocus(_ done: @escaping (Int?) -> Void) { done(nil) }
     func setFocus(_ position: Int) {}
+    func moveFocus(_ position: Int) { setFocus(position) }
+    func driveFocus(_ v: Int) {}
+    func sendRaw(_ bytes: [UInt8]) {}
+    func setOwnTracking(_ on: Bool) {}
+    func readOwnTracking(_ done: @escaping (Bool?) -> Void) { done(nil) }
 }
 
 /// One pan/tilt drive command's trip: handed to the link, written to the socket, and
@@ -487,16 +517,24 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case panTilt, zoom, focus, aeMode, shutter, iris, gain, wbMode, colorTemp
+    private enum Inq { case panTilt, zoom, focus, aeMode, shutter, iris, gain, wbMode, colorTemp, ownTrack
         var length: Int { switch self { case .panTilt: return 11; case .zoom, .focus, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
     private var focusWaiters: [(Int?) -> Void] = []
     private var pending: [(kind: Inq, at: Date)] = []
+    /// When the camera last sent anything on this connection. A PTZOptics can stop answering
+    /// on its control connection while still answering a new one (River Run's Cam 3,
+    /// 2026-12-20: 213 bytes back for 1,915 sent, and nothing for minutes), and the stream
+    /// never closes, so `ask` dials again when questions go unanswered.
+    private var lastHeard = Date()
     private let units = VISCAUnits.ptzOptics
     // The exposure being read, and the last one read.
     private var reading = CameraExposure()
     private var aeMode = -1
     private var lastExposure: CameraExposure?
+    /// Who is waiting to hear whether the camera's own tracking is on.
+    private var trackWaiters: [(Bool?) -> Void] = []
+    private var trackAsk = 0
 
     init(_ camera: PTZCamera, queue: DispatchQueue) {
         self.camera = camera
@@ -505,6 +543,7 @@ final class VISCALink: PTZLink {
 
     func start() {
         rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll(); waiting.removeAll()
+        lastHeard = Date()
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
         if camera.proto == .sonyUDP {
@@ -556,7 +595,7 @@ final class VISCALink: PTZLink {
     private func receive(_ c: NWConnection) {
         let handler: (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void = { [weak self] data, _, done, err in
             guard let self, c === self.conn else { return }
-            if let data, !data.isEmpty { self.online = true; self.received(data) }
+            if let data, !data.isEmpty { self.online = true; self.lastHeard = Date(); self.received(data) }
             // A TCP camera that reboots closes the stream (or errors) without the connection
             // ever leaving .ready, so reconnect here or every later command goes nowhere.
             if self.camera.proto == .rawTCP, err != nil || (done && (data?.isEmpty ?? true)) {
@@ -569,12 +608,12 @@ final class VISCALink: PTZLink {
         else { c.receive(minimumIncompleteLength: 1, maximumLength: 4096, completion: handler) }
     }
 
-    /// Drops a dead connection and dials again in 3 seconds.
-    private func reconnect(_ c: NWConnection) {
+    /// Drops a dead connection and dials again (in 3 seconds, or at once for a deaf one).
+    private func reconnect(_ c: NWConnection, after delay: Double = 3) {
         guard c === conn else { return }
         online = false
         c.cancel()
-        queue.asyncAfter(deadline: .now() + 3) { [weak self] in
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, c === self.conn else { return }
             self.start()
         }
@@ -716,6 +755,40 @@ final class VISCALink: PTZLink {
     func setFocus(_ position: Int) {
         let v = max(0, min(0xFFFF, position))
         send([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF])
+        moveFocus(v)
+    }
+
+    func sendRaw(_ bytes: [UInt8]) { send(bytes) }
+
+    /// VISCA variable focus: 81 01 04 08 2p FF far, 3p near (p 0 to 7), 00 stop.
+    func driveFocus(_ v: Int) {
+        let p = UInt8(max(0, min(7, abs(v) - 1)))
+        send([0x81, 0x01, 0x04, 0x08, v == 0 ? 0x00 : (v > 0 ? 0x20 : 0x30) | p, 0xFF])
+    }
+
+    /// OBSBOT's AI tracking command (Tail 2 VISCA over IP list): 81 01 8E 00 0p FF, 2 on, 3 off.
+    func setOwnTracking(_ on: Bool) { send([0x81, 0x01, 0x8E, 0x00, on ? 0x02 : 0x03, 0xFF]) }
+
+    /// Asks 81 09 8E 00 FF; the camera answers y0 50 0p FF (2 on, 3 off). Nil after half a second.
+    func readOwnTracking(_ done: @escaping (Bool?) -> Void) {
+        trackWaiters.append(done)
+        guard trackWaiters.count == 1 else { return }
+        trackAsk &+= 1
+        let n = trackAsk
+        ask(.ownTrack, [0x81, 0x09, 0x8E, 0x00, 0xFF])
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self, self.trackAsk == n, !self.trackWaiters.isEmpty else { return }
+            self.answerOwnTracking(nil)
+        }
+    }
+
+    private func answerOwnTracking(_ on: Bool?) {
+        let w = trackWaiters
+        trackWaiters = []
+        for f in w { f(on) }
+    }
+    func moveFocus(_ position: Int) {
+        let v = max(0, min(0xFFFF, position))
         send([0x81, 0x01, 0x04, 0x48, UInt8((v >> 12) & 0x0F), UInt8((v >> 8) & 0x0F), UInt8((v >> 4) & 0x0F), UInt8(v & 0x0F), 0xFF])
     }
 
@@ -731,6 +804,13 @@ final class VISCALink: PTZLink {
         // Answers come within a tenth of a second at rest and about 0.4 s while a PTZOptics
         // moves. An inquiry unanswered after 1.5 s never will be; drop just that one, so it
         // doesn't put later answers against the wrong question.
+        // Questions asked and nothing at all heard back for 2.5 s: the connection has gone
+        // deaf. Dial again; the camera answers a new connection straight away.
+        if camera.proto == .rawTCP, let c = conn, now.timeIntervalSince(lastHeard) > 2.5,
+           let oldest = pending.first, now.timeIntervalSince(oldest.at) > 1 {
+            reconnect(c, after: 0.2)
+            return
+        }
         pending.removeAll { now.timeIntervalSince($0.at) > 1.5 }
         pending.append((kind, now))
         send(bytes, inquiry: true)
@@ -783,7 +863,14 @@ final class VISCALink: PTZLink {
             // The camera answers its lens and picture questions in the order asked, but pan
             // and tilt are a separate part of it and can answer before or after them. So an
             // answer goes to the oldest inquiry it has the right shape for.
-            guard let at = pending.firstIndex(where: { $0.kind.length == m.count }) else { continue }
+            guard let at = pending.firstIndex(where: { $0.kind.length == m.count }) else {
+                // An answer in a shape no question expects (an OBSBOT Tail 2 answers iris in 5
+                // bytes, not 7) still answers the oldest lens or picture question: those come
+                // back in the order asked. Left waiting, that question took the next answer of
+                // its shape (the zoom), so position reads never completed.
+                if let odd = pending.firstIndex(where: { $0.kind != .panTilt }) { pending.remove(at: odd) }
+                continue
+            }
             let kind = pending.remove(at: at).kind
             func word(_ at: Int) -> Int {
                 let v = m[at..<at + 4].reduce(0) { ($0 << 4) | Int($1 & 0x0F) }
@@ -807,6 +894,7 @@ final class VISCALink: PTZLink {
                 let f = (Int(m[2] & 0x0F) << 12) | (Int(m[3] & 0x0F) << 8) | (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F)
                 let w = focusWaiters; focusWaiters = []
                 for g in w { g(f) }
+            case .ownTrack: answerOwnTracking(low == 0x02 ? true : low == 0x03 ? false : nil)
             case .aeMode:
                 // 0 full auto, 3 manual, 0A shutter priority, 0B iris priority, 0D bright.
                 aeMode = low
@@ -1279,6 +1367,9 @@ public final class PTZController: ObservableObject {
     @Published public private(set) var models: [UUID: String] = [:]
     /// Each camera's exposure now and the values it accepts.
     @Published public private(set) var exposure: [UUID: CameraExposure] = [:]
+    /// How many times each camera has answered with its exposure, so a caller can tell a
+    /// camera's own answer from the value shown straight away when a change is sent.
+    public private(set) var exposureAnswers: [UUID: Int] = [:]
     /// Camera presets that hold only exposure, by camera.
     @Published public private(set) var exposurePresets: [UUID: Set<Int>] = [:]
     /// Cameras this app currently holds control of. A camera can be answering but not in
@@ -1289,7 +1380,9 @@ public final class PTZController: ObservableObject {
     private var links: [UUID: PTZLink] = [:]
     private var lastDrive: (Int, Int)?
     /// Cameras being panned, tilted or zoomed by hand (or by Claude) right now. Main thread.
-    private var moving: Set<UUID> = [], zooming: Set<UUID> = []
+    private var moving: Set<UUID> = []
+    /// Cameras a person is zooming right now.
+    public private(set) var zooming: Set<UUID> = []
     private let key = "ptzCameras"
 
     public init(load: Bool = true) {
@@ -1321,7 +1414,7 @@ public final class PTZController: ObservableObject {
                 }
                 l.onPresets = { [weak self] names in DispatchQueue.main.async { self?.reportedPresets[c.id] = names } }
                 l.onModel = { [weak self] m in DispatchQueue.main.async { self?.models[c.id] = m } }
-                l.onExposure = { [weak self] e in DispatchQueue.main.async { self?.exposure[c.id] = e } }
+                l.onExposure = { [weak self] e in DispatchQueue.main.async { self?.exposureAnswers[c.id, default: 0] += 1; self?.exposure[c.id] = e } }
                 l.onControl = { [weak self] on in
                     DispatchQueue.main.async { if on { self?.controlled.insert(c.id) } else { self?.controlled.remove(c.id) } }
                 }
@@ -1451,6 +1544,22 @@ public final class PTZController: ObservableObject {
         with(camera) { $0.readFocus { f in DispatchQueue.main.async { done(f) } } }
     }
     public func setFocus(_ position: Int, camera: UUID) { with(camera) { $0.setFocus(position) } }
+    /// Only the focus position (the camera should already be in manual focus): the focus wheel.
+    public func moveFocus(_ position: Int, camera: UUID) { with(camera) { $0.moveFocus(position) } }
+    /// Run the focus continuously (positive far, negative near, 1 to 8 slow to fast; 0 stops).
+    public func driveFocus(_ v: Int, camera: UUID) { with(camera) { $0.driveFocus(v) } }
+
+    /// A VISCA command as given, for camera features CueVideo has no button for (an OBSBOT's
+    /// own people tracking: 81 01 8E 00 02 FF on, 03 off). Ignored by non-VISCA cameras.
+    public func sendVISCA(_ bytes: [UInt8], camera: UUID) { with(camera) { $0.sendRaw(bytes) } }
+
+    /// Turn a camera's own people tracking on or off (cameras with `ownTracking`).
+    public func setOwnTracking(_ on: Bool, camera: UUID) { with(camera) { $0.setOwnTracking(on) } }
+
+    /// Whether a camera's own tracking is on, on main; nil if it can't say.
+    public func readOwnTracking(camera: UUID, _ done: @escaping (Bool?) -> Void) {
+        with(camera) { $0.readOwnTracking { on in DispatchQueue.main.async { done(on) } } }
+    }
     /// Whether the camera's own one-push autofocus can be relied on (Canon), or Churchfront
     /// Video should focus from the picture (VISCA cameras: older PTZOptics ignore one-push
     /// in manual focus, and their autofocus doesn't move the lens on a dim stage).
@@ -1459,6 +1568,14 @@ public final class PTZController: ObservableObject {
 
     /// Presets are numbered from 1 here, whatever the camera counts from.
     public func recall(_ n: Int, camera: UUID? = nil) { manual(camera); with(camera) { $0.recall(n) } }
+
+    /// For auto switching: a camera sent to a shot or preset by Churchfront Video itself, so
+    /// it doesn't count as a person moving it (which stops tracking and holds the shot).
+    public func autoGo(to shot: PTZShot, camera: UUID) {
+        guard shot.kind == .position else { return }
+        with(camera) { $0.goTo(shot.position) }
+    }
+    public func autoRecall(_ n: Int, camera: UUID) { with(camera) { $0.recall(n) } }
     public func store(_ n: Int) { with { $0.store(n) } }
 
     /// Recall a saved shot: move to its position, or set its exposure.

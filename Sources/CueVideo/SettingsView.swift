@@ -388,9 +388,15 @@ struct CameraRow: View {
                     Button("Count from 1") { camera.firstPreset = 1 }
                 }
                 .help("Some VISCA cameras number their presets from 1 instead of 0")
+                Toggle("Tracks itself", isOn: $camera.ownTracking)
+                    .toggleStyle(.checkbox).font(.sans(11))
+                    .help("The camera follows people on its own (OBSBOT Tail 2). Track turns its tracking on and off instead of Churchfront Video following.")
             } else {
                 Text("Read from the camera").font(.sans(11)).foregroundStyle(T.inkSubtle).frame(width: 130, alignment: .leading)
             }
+            Toggle("Tracking", isOn: Binding(get: { !camera.trackingOff }, set: { camera.trackingOff = !$0 }))
+                .toggleStyle(.checkbox).font(.sans(11))
+                .help("Off: this camera has no Track button, and auto switching uses only its saved shots, never following anyone with it.")
             Spacer(minLength: 0)
             IconButton(icon: "trash", help: "Remove \(camera.name)", action: remove)
         }

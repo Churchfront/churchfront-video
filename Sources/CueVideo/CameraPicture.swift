@@ -59,6 +59,14 @@ enum CameraPicture {
         }
     }
 
+    /// Every new frame the camera sends, as fast as it sends them (for focusing).
+    var allFrames: AnyPublisher<CGImage, Never> {
+        switch self {
+        case .rtsp(let u, let id): return RTSPFeedHub.shared.feed(u, camera: id).images(rate: 60)
+        default: return frames
+        }
+    }
+
     /// The latest frame, only while the picture is really coming in.
     var liveImage: CGImage? {
         switch self {
