@@ -231,12 +231,18 @@ public struct CameraExposure: Hashable {
     public var gainIsLevel = false
     /// The camera has one auto exposure mode that takes gain, shutter and iris back together.
     public var hasAutoMode = false
+    /// Shutter and iris are the camera's own step numbers, because CueVideo doesn't know what
+    /// speed or f-number each one is on this make. Higher is a faster shutter, or a wider iris.
+    public var ownSteps = false
     public var allAuto: Bool { gainAuto && shutterAuto && irisAuto }
     public init() {}
 
     public func gainLabel(_ v: Int?) -> String {
         gainIsLevel ? (v.map { "Level \($0)" } ?? "?") : Self.gainText(v)
     }
+
+    public func shutterLabel(_ v: Int?) -> String { ownSteps ? (v.map { "Step \($0)" } ?? "?") : Self.shutterText(v) }
+    public func irisLabel(_ v: Int?) -> String { ownSteps ? (v.map { "Step \($0)" } ?? "?") : Self.irisText(v) }
 
     /// "Auto", "Daylight", "Tungsten" or "4300 K".
     public static func wbText(_ mode: String?, _ kelvin: Int?) -> String {
@@ -466,6 +472,11 @@ final class VISCALink: PTZLink {
     private var reading = CameraExposure()
     private var aeMode = -1
     private var lastExposure: CameraExposure?
+    private var shutterAt: Int?, irisAt: Int?
+    /// The camera refused the color temperature inquiry, so it isn't built on PTZOptics'
+    /// firmware (FoMaKo's KN30A, for one): its shutter and iris positions mean other values
+    /// than our tables say, so they're shown and set as plain steps.
+    private var ownSteps = false
 
     init(_ camera: PTZCamera, queue: DispatchQueue) {
         self.camera = camera
@@ -474,6 +485,7 @@ final class VISCALink: PTZLink {
 
     func start() {
         rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll(); waiting.removeAll()
+        ownSteps = false
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
         if camera.proto == .sonyUDP {
@@ -721,7 +733,12 @@ final class VISCALink: PTZLink {
                     }
                     continue
                 }
-                if !pending.isEmpty { pending.removeFirst() }                   // an inquiry refused
+                // An inquiry refused. Color temperature is the last of the exposure questions,
+                // so report what the others said rather than nothing at all.
+                if !pending.isEmpty, pending.removeFirst().kind == .colorTemp {
+                    ownSteps = true
+                    finishExposure()
+                }
                 continue
             }
             guard type == 0x50, !pending.isEmpty else { continue }
@@ -755,24 +772,41 @@ final class VISCALink: PTZLink {
                 reading.shutterAuto = !(low == 0x03 || low == 0x0A)
                 reading.irisAuto = !(low == 0x03 || low == 0x0B)
                 reading.gainAuto = low != 0x03
-            case .shutter: reading.value.shutter = units.shutter[low]
-            case .iris: reading.value.iris = units.iris[low]
+                shutterAt = nil; irisAt = nil
+            case .shutter: shutterAt = low
+            case .iris: irisAt = low
             case .gain: reading.value.gain = low
             case .wbMode:
                 reading.value.wb = [0x00: "auto", 0x01: "tungsten", 0x02: "daylight", 0x20: "kelvin"][low] ?? "custom"
+                if ownSteps { finishExposure() }   // color temperature isn't asked again
             case .colorTemp:
                 reading.value.kelvin = min(units.kelvinTop, units.kelvinBase + low * units.kelvinStep)
-                reading.gainIsLevel = true
-                reading.hasAutoMode = true
-                reading.gainList = Array(0...units.gainMax)
-                reading.shutterList = units.shutter.values.sorted()
-                reading.irisList = units.iris.values.sorted()
-                reading.kelvinList = Array(stride(from: units.kelvinBase, through: units.kelvinTop, by: units.kelvinStep))
-                lastExposure = reading
-                onExposure?(reading)
+                finishExposure()
             }
         }
         if rx.count > 256 { rx.removeAll() }
+    }
+
+    /// The last exposure answer is in: work out the values and report them.
+    private func finishExposure() {
+        reading.gainIsLevel = true
+        reading.hasAutoMode = true
+        reading.gainList = Array(0...units.gainMax)
+        reading.ownSteps = ownSteps
+        if ownSteps {
+            reading.value.shutter = shutterAt
+            reading.value.iris = irisAt
+            reading.shutterList = Array(0...max(0x21, shutterAt ?? 0))
+            reading.irisList = Array(0...max(0x0D, irisAt ?? 0))
+        } else {
+            reading.value.shutter = shutterAt.flatMap { units.shutter[$0] }
+            reading.value.iris = irisAt.flatMap { units.iris[$0] }
+            reading.shutterList = units.shutter.values.sorted()
+            reading.irisList = units.iris.values.sorted()
+            reading.kelvinList = Array(stride(from: units.kelvinBase, through: units.kelvinTop, by: units.kelvinStep))
+        }
+        lastExposure = reading
+        onExposure?(reading)
     }
 
     private var unackedIsOlderThanInquiry: Bool {
@@ -788,7 +822,7 @@ final class VISCALink: PTZLink {
         ask(.iris, [0x81, 0x09, 0x04, 0x4B, 0xFF])
         ask(.gain, [0x81, 0x09, 0x04, 0x4C, 0xFF])
         ask(.wbMode, [0x81, 0x09, 0x04, 0x35, 0xFF])
-        ask(.colorTemp, [0x81, 0x09, 0x04, 0x20, 0xFF])
+        if !ownSteps { ask(.colorTemp, [0x81, 0x09, 0x04, 0x20, 0xFF]) }
     }
 
     func autoExposure() {
@@ -804,12 +838,15 @@ final class VISCALink: PTZLink {
         if e.hasExposure {
             let had = aeMode == 0x03 ? nil : lastExposure?.value
             send([0x81, 0x01, 0x04, 0x39, 0x03, 0xFF])
-            if let v = e.shutter ?? had?.shutter, let p = units.position(of: v, in: units.shutter) { direct(0x4A, p) }
-            if let v = e.iris ?? had?.iris, let p = units.position(of: v, in: units.iris) { direct(0x4B, p) }
-            if let v = e.gain ?? had?.gain { direct(0x0C, max(0, min(units.gainMax, v))) }
+            if let v = e.shutter ?? had?.shutter, let p = ownSteps ? v : units.position(of: v, in: units.shutter) { direct(0x4A, p) }
+            if let v = e.iris ?? had?.iris, let p = ownSteps ? v : units.position(of: v, in: units.iris) { direct(0x4B, p) }
+            if let v = e.gain ?? had?.gain {
+                // Gain Direct is 4C in Sony's VISCA; PTZOptics documents 0C.
+                direct(ownSteps ? 0x4C : 0x0C, max(0, min(units.gainMax, v)))
+            }
         }
         // White balance: a kelvin value sets color temperature mode; a mode alone sets just that.
-        if let k = e.kelvin, e.wb == nil || e.wb == "kelvin" {
+        if !ownSteps, let k = e.kelvin, e.wb == nil || e.wb == "kelvin" {
             let p = max(0, min((units.kelvinTop - units.kelvinBase) / units.kelvinStep, (k - units.kelvinBase) / units.kelvinStep))
             send([0x81, 0x01, 0x04, 0x35, 0x20, 0xFF])
             send([0x81, 0x01, 0x04, 0x20, UInt8((p >> 4) & 0x0F), UInt8(p & 0x0F), 0xFF])

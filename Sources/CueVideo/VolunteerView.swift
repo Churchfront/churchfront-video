@@ -523,10 +523,10 @@ struct ExposureControls: View {
         VStack(spacing: 6) {
             row("Gain", e.gainLabel(e.value.gain), auto: e.gainAuto, list: e.gainList, value: e.value.gain,
                 brighterIsUp: true) { ptz.setExposure(PTZExposure(gain: $0), camera: camera.id) }
-            row("Shutter", CameraExposure.shutterText(e.value.shutter), auto: e.shutterAuto, list: e.shutterList, value: e.value.shutter,
+            row("Shutter", e.shutterLabel(e.value.shutter), auto: e.shutterAuto, list: e.shutterList, value: e.value.shutter,
                 brighterIsUp: false) { ptz.setExposure(PTZExposure(shutter: $0), camera: camera.id) }
-            row("Iris", CameraExposure.irisText(e.value.iris), auto: e.irisAuto, list: e.irisList, value: e.value.iris,
-                brighterIsUp: false) { ptz.setExposure(PTZExposure(iris: $0), camera: camera.id) }
+            row("Iris", e.irisLabel(e.value.iris), auto: e.irisAuto, list: e.irisList, value: e.value.iris,
+                brighterIsUp: e.ownSteps) { ptz.setExposure(PTZExposure(iris: $0), camera: camera.id) }
             whiteBalance(e)
             if e.hasAutoMode {
                 // One mode for all three on this camera: touching any of them takes it to
@@ -590,9 +590,12 @@ struct ExposureControls: View {
                 Button("Auto") { ptz.setExposure(PTZExposure(wb: "auto"), camera: camera.id) }
                 Button("Daylight") { ptz.setExposure(PTZExposure(wb: "daylight"), camera: camera.id) }
                 Button("Tungsten") { ptz.setExposure(PTZExposure(wb: "tungsten"), camera: camera.id) }
-                Divider()
-                ForEach([3200, 4300, 5600], id: \.self) { v in
-                    Button("\(v) K") { ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: v), camera: camera.id) }
+                // Not on cameras that refuse color temperature (FoMaKo); a Canon keeps them as before.
+                if !e.ownSteps {
+                    Divider()
+                    ForEach([3200, 4300, 5600], id: \.self) { v in
+                        Button("\(v) K") { ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: v), camera: camera.id) }
+                    }
                 }
                 if !others.isEmpty {
                     Divider()

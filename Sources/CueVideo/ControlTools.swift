@@ -363,6 +363,7 @@ enum ControlTools {
             let x = ptz.exposure[c.id] ?? CameraExposure()
             var e = PTZExposure(gain: snap(a["gain"], x.gainList), shutter: snap(a["shutter"], x.shutterList), iris: snap(a["iris"], x.irisList))
             if let w = a["white_balance"] {
+                if x.ownSteps, intValue(w) != nil { throw fail("\(c.name) doesn't take a color temperature here. Use auto, daylight or tungsten.") }
                 if let k = snap(w, x.kelvinList) ?? intValue(w) { e.wb = "kelvin"; e.kelvin = k }
                 else if let m = (w as? String)?.lowercased(), ["auto", "daylight", "tungsten"].contains(m) { e.wb = m }
                 else { throw fail("white_balance is auto, daylight, tungsten, or a kelvin number such as 4300.") }
@@ -398,15 +399,17 @@ enum ControlTools {
                 var e = PTZExposure()
                 // Gain only carries between cameras that count it the same way (dB or levels).
                 if want.contains("gain"), let g = x.gain, tx.gainIsLevel == (ptz.exposure[src.id]?.gainIsLevel ?? false) { e.gain = snap(g, tx.gainList) }
-                if want.contains("shutter"), let v = x.shutter { e.shutter = snap(v, tx.shutterList) }
-                if want.contains("iris"), let v = x.iris { e.iris = snap(v, tx.irisList) }
+                // Shutter and iris likewise: a camera's own steps mean nothing to another make.
+                let sameSteps = tx.ownSteps == (ptz.exposure[src.id]?.ownSteps ?? false)
+                if want.contains("shutter"), sameSteps, let v = x.shutter { e.shutter = snap(v, tx.shutterList) }
+                if want.contains("iris"), sameSteps, let v = x.iris { e.iris = snap(v, tx.irisList) }
                 if want.contains("white_balance") {
                     if x.wb == "kelvin" || x.wb == nil, let k = x.kelvin { e.wb = "kelvin"; e.kelvin = snap(k, tx.kelvinList) }
                     else if let m = x.wb { e.wb = m }
                 }
                 guard e.hasExposure || e.hasWhiteBalance else { continue }
                 ptz.setExposure(e, camera: t.id)
-                changed[t.name] = expo(e, level: tx.gainIsLevel)
+                changed[t.name] = expo(e, level: tx.gainIsLevel, steps: tx.ownSteps)
             }
             done(ok("Matched \(changed.count) camera\(changed.count == 1 ? "" : "s") to \(src.name)",
                     ["source": expo(x), "changed": changed, "skipped": skipped]))
@@ -600,11 +603,11 @@ enum ControlTools {
     // MARK: Status
 
     /// `level`: this camera's gain is a plain level, not tenths of a dB.
-    private static func expo(_ e: PTZExposure, level: Bool = false) -> [String: Any] {
+    private static func expo(_ e: PTZExposure, level: Bool = false, steps: Bool = false) -> [String: Any] {
         var d: [String: Any] = [:]
         if let g = e.gain { d["gain"] = g; d["gain_text"] = level ? "Level \(g)" : CameraExposure.gainText(g) }
-        if let s = e.shutter { d["shutter"] = s; d["shutter_text"] = CameraExposure.shutterText(s) }
-        if let i = e.iris { d["iris"] = i; d["iris_text"] = CameraExposure.irisText(i) }
+        if let s = e.shutter { d["shutter"] = s; d["shutter_text"] = steps ? "Step \(s)" : CameraExposure.shutterText(s) }
+        if let i = e.iris { d["iris"] = i; d["iris_text"] = steps ? "Step \(i)" : CameraExposure.irisText(i) }
         if e.hasWhiteBalance { d["white_balance"] = CameraExposure.wbText(e.wb, e.kelvin) }
         return d
     }
@@ -712,7 +715,8 @@ enum ControlTools {
                 } ?? false,
             ]
             if let x {
-                d["exposure"] = expo(x.value, level: x.gainIsLevel).merging([
+                d["exposure"] = expo(x.value, level: x.gainIsLevel, steps: x.ownSteps).merging([
+                    "shutter_iris_unit": x.ownSteps ? "camera's own steps (higher: faster shutter, wider iris)" : "1/second and f-number x 100",
                     "gain_unit": x.gainIsLevel ? "level" : "tenths of a dB", "can_auto": x.hasAutoMode,
                     "gain_auto": x.gainAuto, "shutter_auto": x.shutterAuto, "iris_auto": x.irisAuto,
                     "gain_values": x.gainList, "shutter_values": x.shutterList, "iris_values": x.irisList,

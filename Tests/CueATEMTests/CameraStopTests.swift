@@ -275,6 +275,44 @@ final class VISCATCPTests: XCTestCase {
         XCTAssertNotNil(timings.first?.ack, "a drive's acknowledgement wasn't matched")
         XCTAssertEqual(fake.drives.count + timings.map(\.dropped).reduce(0, +), 5, "drives lost rather than replaced")
     }
+
+    /// FoMaKo's KN30A refuses the color temperature inquiry and has shutter positions past our
+    /// table. Its exposure must still show, as its own steps, and be set in those steps.
+    func testExposureShowsWhenColorTemperatureIsRefused() throws {
+        let fake = try FakeVISCATCPCamera()
+        fake.refusesColorTemp = true
+        fake.shutter = 25
+        let (ptz, cam) = camera(fake)
+        wait(3) { ptz.exposure[cam.id] != nil }
+        let x = try XCTUnwrap(ptz.exposure[cam.id], "no exposure reported")
+        XCTAssertTrue(x.ownSteps)
+        XCTAssertTrue(x.allAuto)
+        XCTAssertEqual(x.value.shutter, 25)
+        XCTAssertEqual(x.shutterLabel(x.value.shutter), "Step 25")
+        XCTAssertFalse(x.gainList.isEmpty || x.shutterList.isEmpty || x.irisList.isEmpty)
+        XCTAssertTrue(x.kelvinList.isEmpty)
+        ptz.setExposure(PTZExposure(shutter: 24), camera: cam.id)
+        wait(2) { fake.commands.count >= 4 }
+        XCTAssertEqual(fake.commands.first, [0x81, 0x01, 0x04, 0x39, 0x03, 0xFF], "not put in manual first")
+        XCTAssertTrue(fake.commands.contains([0x81, 0x01, 0x04, 0x4A, 0, 0, 1, 8, 0xFF]), "shutter step not sent as is")
+        XCTAssertTrue(fake.commands.contains([0x81, 0x01, 0x04, 0x4C, 0, 0, 0, 2, 0xFF]), "gain not kept")
+    }
+
+    /// A PTZOptics, which answers it, still shows speeds and f-numbers.
+    func testExposureInSpeedsWhenColorTemperatureIsAnswered() throws {
+        let fake = try FakeVISCATCPCamera()
+        let (ptz, cam) = camera(fake)
+        wait(3) { ptz.exposure[cam.id] != nil }
+        let x = try XCTUnwrap(ptz.exposure[cam.id])
+        XCTAssertFalse(x.ownSteps)
+        XCTAssertEqual(x.value.shutter, 60)
+        XCTAssertEqual(x.value.iris, 960)
+        XCTAssertFalse(x.kelvinList.isEmpty)
+        ptz.setExposure(PTZExposure(shutter: 90), camera: cam.id)
+        wait(2) { fake.commands.count >= 4 }
+        XCTAssertTrue(fake.commands.contains([0x81, 0x01, 0x04, 0x4A, 0, 0, 0, 3, 0xFF]))
+        XCTAssertTrue(fake.commands.contains([0x81, 0x01, 0x04, 0x0C, 0, 0, 0, 2, 0xFF]))
+    }
 }
 
 /// A pretend PTZOptics on VISCA over TCP: acknowledges and completes commands, answers
@@ -289,6 +327,11 @@ final class FakeVISCATCPCamera {
     var inquiryDelay = 0.0
     var refuseNextCommands = 0
     var zoom = 0
+    var refusesColorTemp = false
+    var shutter = 2
+    private var _commands: [[UInt8]] = []
+    /// Every command that isn't an inquiry, in order.
+    var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
 
     var drives: [Date] { lock.lock(); defer { lock.unlock() }; return _drives }
     var connected: Bool { lock.lock(); defer { lock.unlock() }; return _connected }
@@ -332,13 +375,16 @@ final class FakeVISCATCPCamera {
             if m[2] == 0x04, m[3] == 0x47 { reply([0x90, 0x50] + nib(zoom) + [0xFF], after: inquiryDelay) }
             // Exposure, asked on connecting: AE mode, white balance mode and color temperature
             // in one byte; shutter, iris and gain in two nibbles.
+            if refusesColorTemp, m[2] == 0x04, m[3] == 0x20 { reply([0x90, 0x60, 0x02, 0xFF]); return }
+            if m[2] == 0x04, m[3] == 0x4A { reply([0x90, 0x50] + nib(shutter) + [0xFF]); return }
             if m[2] == 0x04, [0x39, 0x35, 0x20].contains(m[3]) { reply([0x90, 0x50, 0x00, 0xFF]) }
-            if m[2] == 0x04, [0x4A, 0x4B, 0x4C].contains(m[3]) { reply([0x90, 0x50, 0x00, 0x00, 0x00, 0x02, 0xFF]) }
+            if m[2] == 0x04, [0x4B, 0x4C].contains(m[3]) { reply([0x90, 0x50, 0x00, 0x00, 0x00, 0x02, 0xFF]) }
             return
         }
         lock.lock()
         let isDrive = m.count == 9 && m[2] == 0x06 && m[3] == 0x01
         if isDrive { _drives.append(Date()) }
+        _commands.append(m)
         let refuse = refuseNextCommands > 0
         if refuse { refuseNextCommands -= 1 }
         lock.unlock()
