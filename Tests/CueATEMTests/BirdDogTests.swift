@@ -173,6 +173,81 @@ final class BirdDogTests: XCTestCase {
         XCTAssertEqual(ptz.exposure[cam.id]?.value.wb, "tungsten")
     }
 
+    private let stop: [UInt8] = [0x81, 0x01, 0x06, 0x01, 1, 1, 0x03, 0x03, 0xFF]
+
+    /// UDP loses packets: a stop that goes missing is sent again, or the camera would carry on.
+    func testALostStopIsSentAgain() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        wait(0.2)
+        fake.lose(stop, times: 2)
+        ptz.stopDrive(camera: cam.id)
+        wait(2) { fake.commands.contains(self.stop) }
+        XCTAssertEqual(fake.lost.count, 2)
+        XCTAssertTrue(fake.commands.contains(stop), "the stop never arrived")
+        // Acknowledged: that's the end of it.
+        wait(0.8)
+        XCTAssertEqual(fake.commands.filter { $0 == self.stop }.count, 1)
+    }
+
+    /// Sending it again must not cut short a move that came after it.
+    func testALostStopGivesWayToANewMove() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        fake.lose(stop, times: 100)
+        ptz.stopDrive(camera: cam.id)
+        wait(1) { !fake.lost.isEmpty }
+        ptz.trackGo(to: PTZPosition(pan: 294, tilt: 5, zoom: 0), zoom: false, camera: cam.id)
+        wait(0.1)
+        let before = fake.lost.count
+        wait(1)
+        XCTAssertEqual(fake.lost.count, before)
+    }
+
+    /// Any of the exposure answers can be lost; the others must still go where they belong.
+    func testALostExposureAnswerIsAskedForAgain() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil }
+        for ask: [UInt8] in [[0x81, 0x09, 0x04, 0x4A, 0xFF], [0x81, 0x09, 0x04, 0x39, 0xFF], [0x81, 0x09, 0x04, 0x35, 0xFF]] {
+            let had = fake.lost.count
+            fake.lose(ask, times: 1)
+            ptz.setExposure(PTZExposure(shutter: 60, wb: "auto"), camera: cam.id)   // shown at once; the camera says otherwise
+            wait(4) { ptz.exposure[cam.id]?.value.wb == "tungsten" }
+            XCTAssertEqual(fake.lost.count, had + 1)
+            let e = try XCTUnwrap(ptz.exposure[cam.id])
+            XCTAssertEqual(e.value.shutter, 125)
+            XCTAssertEqual(e.value.iris, 680)
+            XCTAssertEqual(e.value.gain, 321)
+            XCTAssertEqual(e.value.wb, "tungsten")
+            XCTAssertFalse(e.gainAuto)
+        }
+    }
+
+    /// The web API can be slower to start than the rest of the camera.
+    func testTheFrameRateIsAskedForUntilItAnswers() throws {
+        let (fake, ptz, cam) = try start(format: "")
+        wait(3) { ptz.exposure[cam.id] != nil }
+        XCTAssertEqual(ptz.exposure[cam.id]?.value.shutter, 125)
+        fake.format = "1080p50"
+        wait(7) { ptz.exposure[cam.id]?.value.shutter == 120 }
+        XCTAssertEqual(ptz.exposure[cam.id]?.value.shutter, 120)
+    }
+
+    /// Other things answer on port 8080, some with far more than was asked for.
+    func testABigAnswerIsGivenUpOn() throws {
+        let (fake, _, _) = try start()
+        let fetch = SmallFetch(timeout: 3)
+        var about: Data??, big: Data??
+        let base = "http://127.0.0.1:\(fake.apiPort)"
+        fetch.get(try XCTUnwrap(URL(string: base + "/about"))) { d in DispatchQueue.main.async { about = .some(d) } }
+        fetch.get(try XCTUnwrap(URL(string: base + "/big"))) { d in DispatchQueue.main.async { big = .some(d) } }
+        fetch.finish()
+        wait(4) { about != nil && big != nil }
+        XCTAssertNotNil(about ?? nil)
+        XCTAssertTrue(big != nil && big! == nil, "took a big answer")
+    }
+
     /// Cameras get switched on after the app, and unplugged while it runs.
     func testACameraThatStartsLateAndLeavesIsNoticed() throws {
         let (fake, ptz, cam) = try start()
@@ -193,12 +268,26 @@ final class FakeBirdDog {
     private let queue = DispatchQueue(label: "fake.birddog")
     private let lock = NSLock()
     private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false, _heard = 0
-    private let format: String
+    private var _format: String, _losing: (what: [UInt8], times: Int)?, _lost: [[UInt8]] = []
     let port: UInt16, apiPort: UInt16
 
     var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
     /// Packets that came in, answered or not.
     var heard: Int { lock.lock(); defer { lock.unlock() }; return _heard }
+    /// The video format its web API gives; empty for an API that isn't ready.
+    var format: String {
+        get { lock.lock(); defer { lock.unlock() }; return _format }
+        set { lock.lock(); _format = newValue; lock.unlock() }
+    }
+    /// Loses this message on its way here, so many times.
+    func lose(_ what: [UInt8], times: Int) { lock.lock(); _losing = (what, times); lock.unlock() }
+    var lost: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _lost }
+    private func loses(_ v: [UInt8]) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let l = _losing, l.what == v, l.times > 0 else { return false }
+        _losing = (l.what, l.times - 1); _lost.append(v)
+        return true
+    }
     /// "/path body" of each POST.
     var posts: [String] { lock.lock(); defer { lock.unlock() }; return _posts }
     var silent: Bool {
@@ -207,7 +296,7 @@ final class FakeBirdDog {
     }
 
     init(format: String) throws {
-        self.format = format
+        _format = format
         udp = try NWListener(using: .udp, on: .any)
         tcp = try NWListener(using: .tcp, on: .any)
         let ready = DispatchSemaphore(value: 0)
@@ -234,7 +323,7 @@ final class FakeBirdDog {
             if let d = data.map({ [UInt8]($0) }), d.count > 8, !self.silent {
                 if d[0] == 0x02 {
                     c.send(content: Data([0x02, 0x01, 0, 1, 0, 0, 0, 0, 0x01]), completion: .idempotent)
-                } else {
+                } else if !self.loses(Array(d[8...])) {
                     let v = Array(d[8...])
                     self.lock.lock(); self._commands.append(v); self.lock.unlock()
                     for r in self.replies(v) {
@@ -274,7 +363,8 @@ final class FakeBirdDog {
             var body = "{}"
             if post { self.lock.lock(); self._posts.append("\(path) \(parts[1])"); self.lock.unlock() }
             else if path == "/about" { body = #"{"HardwareVersion":"BirdDog P200A4_A5","HostName":"camera-a"}"# }
-            else if path == "/encodesetup" { body = "{\"VideoFormat\":\"\(self.format)\"}" }
+            else if path == "/big" { body = String(repeating: "x", count: 200_000) }
+            else if path == "/encodesetup", !self.format.isEmpty { body = "{\"VideoFormat\":\"\(self.format)\"}" }
             let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             c.send(content: Data(reply.utf8), completion: .contentProcessed { _ in c.cancel() })
         }

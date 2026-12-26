@@ -357,7 +357,6 @@ protocol PTZLink: AnyObject {
 }
 
 extension PTZLink {
-    func goGently(to p: PTZPosition, zoom: Bool) { goTo(p) }
     func readShotPosition(_ done: @escaping (PTZPosition?) -> Void) { readPosition(done) }
     func readZoom(_ done: @escaping (Int?) -> Void) { readPosition { done($0?.zoom) } }
 }
@@ -515,7 +514,13 @@ final class VISCALink: PTZLink {
     /// Commands written and not yet acknowledged, oldest first. The camera acknowledges a
     /// connection's commands in the order sent (y0 4z FF, z its socket), then completes
     /// each (y0 5z FF) or reports an error (y0 6z ee FF).
-    private var unacked: [(cmd: Cmd, queued: Date, sent: Date, dropped: Int)] = []
+    private var unacked: [(cmd: Cmd, queued: Date, sent: Date, dropped: Int, seq: UInt32)] = []
+    /// BirdDog: the latest drive and zoom, until the camera acknowledges them. UDP can lose one,
+    /// and a lost stop leaves the camera moving, so it's sent again (see `confirm`).
+    private var latest: [Cmd: (bytes: [UInt8], seq: UInt32, tries: Int)] = [:]
+    /// BirdDog: whether replies carry the number of what they answer, and how many in a row
+    /// since have carried one that isn't waiting.
+    private var numbered = false, strays = 0
     /// What each of the camera's command sockets is running, from its acknowledgement until it completes.
     private var sockets: [UInt8: Cmd] = [:]
     private var zoomWaiters: [(Int?) -> Void] = []
@@ -532,9 +537,15 @@ final class VISCALink: PTZLink {
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
     private enum Inq { case panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
+        /// What a BirdDog's exposure is read with.
+        static let exposure: Set<Inq> = [.aeMode, .shutter, .iris, .gain, .wbMode]
         var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
-    private var pending: [(kind: Inq, at: Date)] = []
+    private var pending: [(kind: Inq, at: Date, seq: UInt32)] = []
+    /// BirdDog: which exposure answers are in, and which read they belong to.
+    private var got: Set<Inq> = [], exposureRead = 0
+    /// BirdDog: whether its web API has said its model and frame rate yet.
+    private var modelKnown = false, formatKnown = false
     private var units: VISCAUnits
     // The exposure being read, and the last one read.
     private var reading = CameraExposure()
@@ -553,6 +564,7 @@ final class VISCALink: PTZLink {
 
     func start() {
         rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll(); waiting.removeAll()
+        latest.removeAll(); numbered = false; strays = 0
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
         if camera.proto.isUDP {
@@ -612,6 +624,7 @@ final class VISCALink: PTZLink {
         guard c === conn else { return }
         if online, Date().timeIntervalSince(lastHeard) > 10 { online = false }
         ask(.panTilt, [0x81, 0x09, 0x06, 0x12, 0xFF])
+        if online { askAbout() }
         queue.asyncAfter(deadline: .now() + 4) { [weak self, weak c] in
             guard let self, let c else { return }
             self.checkAnswering(c)
@@ -620,11 +633,28 @@ final class VISCALink: PTZLink {
 
     /// A BirdDog has just started answering: read its model, frame rate and exposure.
     private func birdDogAnswered() {
+        modelKnown = false; formatKnown = false
         readExposure()
-        api?.model { [weak self] m in self?.queue.async { if let self, let m { self.onModel?(m) } } }
+        askAbout()
+    }
+
+    /// Asks the web API for whatever it hasn't said yet. It can be slower to start than the
+    /// rest of the camera, so this is asked again with each check that the camera's there.
+    private func askAbout() {
+        if !modelKnown {
+            api?.model { [weak self] m in
+                self?.queue.async {
+                    guard let self, let m, !self.modelKnown else { return }
+                    self.modelKnown = true
+                    self.onModel?(m)
+                }
+            }
+        }
+        guard !formatKnown else { return }
         api?.videoFormat { [weak self] f in
             self?.queue.async {
-                guard let self, let f else { return }
+                guard let self, let f, !self.formatKnown else { return }
+                self.formatKnown = true
                 let fifty = BirdDogAPI.isFiftyHz(f)
                 guard fifty != (self.units.shutter[6] == 50) else { return }
                 self.units = .birdDogP200(fiftyHz: fifty)
@@ -685,16 +715,47 @@ final class VISCALink: PTZLink {
         transmit(visca, cmd, queued: now, dropped: 0)
     }
 
-    private func transmit(_ visca: [UInt8], _ cmd: Cmd, queued: Date, dropped: Int) {
+    private func transmit(_ visca: [UInt8], _ cmd: Cmd, queued: Date, dropped: Int, tries: Int = 0) {
         if cmd == .drive { lastDrive = visca }
+        let n = seq &+ 1   // the number `write` gives it
+        if camera.proto == .birdDog, cmd != .other { latest[cmd] = (visca, n, tries); confirm(cmd, n) }
         if cmd != .other { inFlight.insert(cmd) }
         write(visca, inquiry: false) { [weak self] ok in
             guard let self else { return }
-            if ok { self.unacked.append((cmd, queued, Date(), dropped)); self.expireUnacked() }
+            if ok { self.unacked.append((cmd, queued, Date(), dropped, n)); self.expireUnacked() }
             guard cmd != .other else { return }
             self.inFlight.remove(cmd)
             if let next = self.waiting.removeValue(forKey: cmd) { self.transmit(next.bytes, cmd, queued: next.queued, dropped: next.dropped) }
         }
+    }
+
+    /// Sends a drive or zoom again if the camera hasn't acknowledged it, for up to 3 seconds,
+    /// unless something newer has taken its place.
+    private func confirm(_ cmd: Cmd, _ n: UInt32) {
+        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+            guard let self, let l = self.latest[cmd], l.seq == n, l.tries < 10 else { return }
+            guard !self.inFlight.contains(cmd) else { self.confirm(cmd, n); return }
+            self.transmit(l.bytes, cmd, queued: Date(), dropped: 0, tries: l.tries + 1)
+        }
+    }
+
+    /// A BirdDog is about to be sent somewhere: a stop still waiting, or waiting to be sent
+    /// again, mustn't cut that short.
+    private func takeOver(zoom: Bool) {
+        guard camera.proto == .birdDog else { return }
+        lastDrive = nil; latest[.drive] = nil; waiting[.drive] = nil
+        if zoom { latest[.zoom] = nil; waiting[.zoom] = nil }
+    }
+
+    /// Which of these a BirdDog's reply answers, by its number. `sure` when the camera numbers
+    /// its replies, so one that matches nothing is late or stray and answers none of them.
+    private func answered(_ waiting: [UInt32], _ reply: UInt32?) -> (at: Int?, sure: Bool) {
+        guard let reply else { return (nil, false) }
+        if let i = waiting.firstIndex(of: reply) { numbered = true; strays = 0; return (i, true) }
+        guard numbered else { return (nil, false) }
+        strays += 1
+        if strays > 20 { numbered = false }   // it only looked as if it did
+        return (nil, true)
     }
 
     /// Writes to the socket; `done` runs on `queue` once it's gone (false if it couldn't).
@@ -752,8 +813,9 @@ final class VISCALink: PTZLink {
 
     func autoFocus(_ on: Bool) { send([0x81, 0x01, 0x04, 0x38, on ? 0x02 : 0x03, 0xFF]) }
     func focusOnce() { send([0x81, 0x01, 0x04, 0x18, 0x01, 0xFF]) }
-    func home() { send([0x81, 0x01, 0x06, 0x04, 0xFF]) }
+    func home() { takeOver(zoom: false); send([0x81, 0x01, 0x06, 0x04, 0xFF]) }
     func recall(_ n: Int) {
+        takeOver(zoom: true)
         if let api { api.recall(n); return }
         send([0x81, 0x01, 0x04, 0x3F, 0x02, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF])
     }
@@ -810,7 +872,7 @@ final class VISCALink: PTZLink {
         // moves. An inquiry unanswered after 1.5 s never will be; drop just that one, so it
         // doesn't put later answers against the wrong question.
         pending.removeAll { now.timeIntervalSince($0.at) > 1.5 }
-        pending.append((kind, now))
+        pending.append((kind, now, seq &+ 1))
         send(bytes, inquiry: true)
     }
 
@@ -824,6 +886,8 @@ final class VISCALink: PTZLink {
         // VISCA over IP puts an 8-byte header in front of each message.
         // One that starts with 02 answers the sequence reset: it isn't a VISCA message.
         if camera.proto.isUDP, data.first == 0x02 { return }
+        let number: UInt32? = camera.proto == .birdDog && data.count > 8
+            ? data.dropFirst(4).prefix(4).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) } : nil
         rx.append(contentsOf: camera.proto.isUDP ? data.dropFirst(8) : data[...])
         while let end = rx.firstIndex(of: 0xFF) {
             let m = Array(rx[...end])
@@ -833,9 +897,11 @@ final class VISCALink: PTZLink {
             if type == 0x40 {
                 // Acknowledged: the oldest command still waiting, now running on `socket`.
                 expireUnacked()
-                guard !unacked.isEmpty else { continue }
-                let c = unacked.removeFirst()
+                let mine = answered(unacked.map { $0.seq }, number)
+                guard !unacked.isEmpty, mine.at != nil || !mine.sure else { continue }
+                let c = unacked.remove(at: mine.at ?? 0)
                 sockets[socket] = c.cmd
+                if latest[c.cmd]?.seq == c.seq { latest[c.cmd] = nil }
                 if c.cmd == .drive { onDriveTiming?(DriveTiming(queued: c.queued, sent: c.sent, ack: Date(), dropped: c.dropped)) }
                 continue
             }
@@ -843,11 +909,14 @@ final class VISCALink: PTZLink {
             if type == 0x60 {
                 let code = m.count > 3 ? m[2] : 0
                 if socket != 0 { sockets[socket] = nil; continue }             // that command failed
-                if code == 0x03 || (code == 0x02 && unackedIsOlderThanInquiry) {
+                if let number, let i = pending.firstIndex(where: { $0.seq == number }) { pending.remove(at: i); continue }
+                let mine = answered(unacked.map { $0.seq }, number)
+                if mine.at == nil, mine.sure { continue }
+                if mine.at != nil || code == 0x03 || (code == 0x02 && unackedIsOlderThanInquiry) {
                     // A command the camera had no room for. If it was a drive, send the latest
                     // drive again, so a stop is never lost.
                     guard !unacked.isEmpty else { continue }
-                    let c = unacked.removeFirst()
+                    let c = unacked.remove(at: mine.at ?? 0)
                     if c.cmd == .drive, let d = lastDrive {
                         queue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
                             guard let self, self.waiting[.drive] == nil, !self.inFlight.contains(.drive), self.lastDrive == d else { return }
@@ -863,7 +932,10 @@ final class VISCALink: PTZLink {
             // The camera answers its lens and picture questions in the order asked, but pan
             // and tilt are a separate part of it and can answer before or after them. So an
             // answer goes to the oldest inquiry it has the right shape for.
-            guard let at = pending.firstIndex(where: { $0.kind.length == m.count }) else { continue }
+            // A BirdDog's says which by its number: over UDP, any answer can be lost or late.
+            let mine = answered(pending.map { $0.seq }, number)
+            if mine.sure, mine.at.map({ pending[$0].kind.length != m.count }) ?? true { continue }
+            guard let at = mine.at ?? pending.firstIndex(where: { $0.kind.length == m.count }) else { continue }
             let kind = pending.remove(at: at).kind
             func word(_ at: Int) -> Int {
                 let v = m[at..<at + 4].reduce(0) { ($0 << 4) | Int($1 & 0x0F) }
@@ -886,7 +958,7 @@ final class VISCALink: PTZLink {
             case .aeMode:
                 // 0 full auto, 3 manual, 0A shutter priority, 0B iris priority, 0D bright.
                 aeMode = low
-                reading = CameraExposure()
+                if camera.proto != .birdDog { reading = CameraExposure() }   // its other answers may be in already
                 reading.shutterAuto = !(low == 0x03 || low == 0x0A)
                 reading.irisAuto = !(low == 0x03 || low == 0x0B)
                 reading.gainAuto = low != 0x03
@@ -895,11 +967,15 @@ final class VISCALink: PTZLink {
             case .gain: reading.value.gain = units.gain.isEmpty ? low : units.gain[low]
             case .wbMode:
                 reading.value.wb = [0x00: "auto", 0x01: "tungsten", 0x02: "daylight", 0x20: "kelvin"][low] ?? "custom"
-                if !units.hasKelvin { finishReading() }
             case .colorTemp:
                 reading.value.kelvin = min(units.kelvinTop, units.kelvinBase + low * units.kelvinStep)
                 reading.kelvinList = Array(stride(from: units.kelvinBase, through: units.kelvinTop, by: units.kelvinStep))
                 finishReading()
+            }
+            // A BirdDog's answers can come in any order, so it's read once they're all in.
+            if camera.proto == .birdDog, Inq.exposure.contains(kind) {
+                got.insert(kind)
+                if got == Inq.exposure { finishReading() }
             }
         }
         if rx.count > 256 { rx.removeAll() }
@@ -923,7 +999,20 @@ final class VISCALink: PTZLink {
     }
 
     /// Gain, shutter, iris and white balance as they are now, reported through onExposure.
-    func readExposure() {
+    func readExposure() { readExposure(tries: 0) }
+
+    private func readExposure(tries: Int) {
+        if camera.proto == .birdDog {
+            // Afresh: answers to an earlier read don't count, and it's read again if any are lost.
+            pending.removeAll { Inq.exposure.contains($0.kind) }
+            got = []; reading = CameraExposure()
+            exposureRead &+= 1
+            let n = exposureRead
+            queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.online, self.exposureRead == n, self.got != Inq.exposure, tries < 4 else { return }
+                self.readExposure(tries: tries + 1)
+            }
+        }
         ask(.aeMode, [0x81, 0x09, 0x04, 0x39, 0xFF])
         ask(.shutter, [0x81, 0x09, 0x04, 0x4A, 0xFF])
         ask(.iris, [0x81, 0x09, 0x04, 0x4B, 0xFF])
@@ -971,6 +1060,7 @@ final class VISCALink: PTZLink {
 
     private func go(_ p: PTZPosition, pan: UInt8, tilt: UInt8, zoom: Bool = true) {
         func nibbles(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (12 - 4 * $0)) & 0x0F) } }
+        takeOver(zoom: zoom)
         send([0x81, 0x01, 0x06, 0x02, pan, tilt] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF])
         if zoom { send([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF]) }
     }
@@ -992,15 +1082,17 @@ public final class BirdDogAPI {
     public static var port: UInt16 = 8080
     private let base: String
     private let http: URLSession
+    private let small = SmallFetch(timeout: 3)
 
     public init(host: String) {
         base = "http://\(host):\(Self.port)/"
         let c = URLSessionConfiguration.ephemeral
         c.timeoutIntervalForRequest = 3
+        c.timeoutIntervalForResource = 10
         http = URLSession(configuration: c)
     }
 
-    deinit { http.finishTasksAndInvalidate() }
+    deinit { http.finishTasksAndInvalidate(); small.finish() }
 
     public func recall(_ n: Int) { post("recall", ["Preset": "Preset-\(n)"]) }
     public func save(_ n: Int) { post("save", ["Preset": "Preset-\(n)"]) }
@@ -1024,10 +1116,47 @@ public final class BirdDogAPI {
 
     private func get(_ path: String, _ done: @escaping ([String: Any]?) -> Void) {
         guard let url = URL(string: base + path) else { done(nil); return }
-        http.dataTask(with: url) { data, _, _ in
-            // These answers are a few hundred bytes: anything big isn't one.
-            done(data.flatMap { $0.count <= 65_536 ? $0 : nil }.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])
-        }.resume()
+        small.get(url) { data in done(data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]) }
+    }
+}
+
+/// Fetches answers that should be a few hundred bytes, from things on the network that may not
+/// be what they're taken for: gives up on one that's big, or that never ends.
+public final class SmallFetch: NSObject, URLSessionDataDelegate {
+    private var session: URLSession!
+    private let lock = NSLock(), limit: Int
+    private var tasks: [Int: (data: Data, done: (Data?) -> Void)] = [:]
+
+    /// `timeout` is for the whole answer. Call `finish` when there's no more to fetch.
+    public init(timeout: Double, limit: Int = 65_536) {
+        self.limit = limit
+        super.init()
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = timeout
+        c.timeoutIntervalForResource = timeout
+        session = URLSession(configuration: c, delegate: self, delegateQueue: nil)
+    }
+
+    /// Lets go once what's under way is done (until then the session keeps this alive).
+    public func finish() { session.finishTasksAndInvalidate() }
+
+    public func get(_ url: URL, _ done: @escaping (Data?) -> Void) {
+        let t = session.dataTask(with: url)
+        lock.lock(); tasks[t.taskIdentifier] = (Data(), done); lock.unlock()
+        t.resume()
+    }
+
+    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        tasks[dataTask.taskIdentifier]?.data.append(data)
+        let big = (tasks[dataTask.taskIdentifier]?.data.count ?? 0) > limit
+        lock.unlock()
+        if big { dataTask.cancel() }
+    }
+
+    public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock(); let t = tasks.removeValue(forKey: task.taskIdentifier); lock.unlock()
+        t?.done(error == nil && t!.data.count <= limit ? t!.data : nil)
     }
 }
 
@@ -1393,6 +1522,13 @@ final class CanonLink: PTZLink {
     func goTo(_ p: PTZPosition) {
         let q = "pan=\(p.pan)&tilt=\(p.tilt)&zoom=\(p.zoom)"
         lastDrive = q  // so a joystick stop still waiting to be re-sent can't cut this move short
+        control(q, key: "drive")
+    }
+
+    func goGently(to p: PTZPosition, zoom: Bool) {
+        guard !zoom else { goTo(p); return }
+        let q = "pan=\(p.pan)&tilt=\(p.tilt)"
+        lastDrive = q
         control(q, key: "drive")
     }
 }

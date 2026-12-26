@@ -532,12 +532,14 @@ final class AutoTracker: ObservableObject {
             return c
         }
         var choice = IdentityMatch.choose(candidates, reach: reach, gone: gone, model: .init(own: s.ownLook, others: s.otherLook))
-        if few, gone > 1.5, choice == .wait {
+        // After a gap, being nearest isn't enough: it's their look, or being the only one there.
+        if few, gone > 0.7, case .take(_, sure: false) = choice { choice = .wait }
+        if few, gone > 0.7, choice == .wait {
             // Across the room, or in other light, they don't look like they did close up. Just
             // one person there, the right size, for most of a second: it's them.
             let could = Self.couldBe(everyone, fov: s.fov, known: s.headSize)
             if could.count == 1 {
-                if could[0].scale != nil, let one = people.firstIndex(where: { $0.eye == could[0].eye }) {
+                if could[0].scale != nil || s.headSize == nil, let one = people.firstIndex(where: { $0.eye == could[0].eye }) {
                     // Steadily there, not a flicker now and then.
                     if s.loneSince == nil || now.timeIntervalSince(s.loneAt) > 0.4 { s.loneSince = now }
                     s.loneAt = now
@@ -904,7 +906,8 @@ final class AutoTracker: ObservableObject {
         let mayZoom = config.trackZoom && s.manualZoomAt == nil
         if !mayZoom, s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
         // Off one side: out straight away. Otherwise look where they were for a moment first.
-        let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide, allowed: mayZoom)
+        let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide,
+                                   allowed: mayZoom && s.holdScale != nil)   // with no size to go back to, it would stay wide
         send(&s, pan * 100, 0, zoom)
         if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let p = s.lastGood {
             // Back where they were (still wide, if it widened, or as the volunteer zoomed it).

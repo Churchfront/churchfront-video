@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CueATEM
 
 /// Finds the switcher and cameras on this Mac's network, so a church's assistant (or a
 /// person in Setup) never has to look up an IP address. Four passes, run together:
@@ -26,14 +27,17 @@ enum DeviceFinder {
         DispatchQueue.global().async { probeATEM(nets, wait: seconds).forEach(add); group.leave() }
 
         let session = URLSession(configuration: { let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForRequest = seconds - 0.5; return c }())
+        // All sorts of things answer on 8080, so nothing big or endless is waited for.
+        let small = SmallFetch(timeout: seconds - 0.5)
         for host in nets.flatMap(hosts(in:)) {
             guard let url = URL(string: "http://\(host):8080/about") else { continue }
             group.enter()
-            session.dataTask(with: url) { data, _, _ in
-                defer { group.leave() }
+            small.get(url) { data in
                 if let data, let f = birdDog(data, host: host) { add(f) }
-            }.resume()
+                group.leave()
+            }
         }
+        small.finish()
         for host in nets.flatMap(hosts(in:)) {
             guard let url = URL(string: "http://\(host)/-wvhttp-01-/info.cgi") else { continue }
             group.enter()
