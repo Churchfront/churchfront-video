@@ -901,7 +901,6 @@ final class AutoTracker: ObservableObject {
         // Not without knowing where it's pointing. And with tilt switched off on the way back,
         // it stops, and goes back without.
         if !s.fovKnown || (s.returning && s.returningTilt && !config.trackTilt) {
-            if s.returning { s.wentBack = false }
             hold(&s)
             if !s.fovKnown { return }
         }
@@ -989,7 +988,8 @@ final class AutoTracker: ObservableObject {
         s.stepPan = StepDrive(); s.stepTilt = StepDrive()
         send(&s, 0, 0, 0)
         // `send` only sends changes, and on the way back the speeds are already 0.
-        if s.returning { s.returning = false; ptz.trackDriveRaw(pan: 0, tilt: 0, camera: s.camera) }
+        // Cut short, it hasn't been back: if they're still gone it sets off again.
+        if s.returning { s.returning = false; s.wentBack = false; ptz.trackDriveRaw(pan: 0, tilt: 0, camera: s.camera) }
         if s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
     }
 

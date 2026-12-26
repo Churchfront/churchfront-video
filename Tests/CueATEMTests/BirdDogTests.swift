@@ -38,7 +38,7 @@ final class BirdDogTests: XCTestCase {
     /// It has no color temperature and refuses to be asked for one; exposure must still show.
     func testExposureIsReadInBirdDogUnits() throws {
         let (fake, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil && ptz.models[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil && ptz.models[cam.id] != nil }
         let e = try XCTUnwrap(ptz.exposure[cam.id], "exposure was never reported")
         XCTAssertEqual(e.value.shutter, 125)     // position 9 at 59.94
         XCTAssertEqual(e.value.iris, 680)        // position 9
@@ -58,7 +58,7 @@ final class BirdDogTests: XCTestCase {
 
     func testSettingExposureSendsBirdDogPositions() throws {
         let (fake, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil }
         ptz.setExposure(PTZExposure(gain: 71, shutter: 60, iris: 160), camera: cam.id)
         let want: [[UInt8]] = [[0x81, 0x01, 0x04, 0x39, 0x03, 0xFF],
                                [0x81, 0x01, 0x04, 0x4A, 0, 0, 0, 6, 0xFF],
@@ -113,7 +113,7 @@ final class BirdDogTests: XCTestCase {
 
     func testPositionInDegreesAndInCounts() throws {
         let (_, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil }
         var degrees: PTZPosition?, counts: PTZPosition?
         ptz.readPosition(camera: cam.id) { degrees = $0 }
         wait(1) { degrees != nil }
@@ -158,7 +158,7 @@ final class BirdDogTests: XCTestCase {
     /// An answer that's lost on the way must not leave the next exposure read taking the wrong one.
     func testALostHeartbeatDoesNotUpsetExposure() throws {
         let (fake, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil }
         XCTAssertNotNil(ptz.exposure[cam.id])
         wait(1)
         // The next heartbeat goes unanswered, and exposure is set and read back straight after.
@@ -191,6 +191,20 @@ final class BirdDogTests: XCTestCase {
         XCTAssertEqual(fake.commands.filter { $0 == self.stop }.count, 1)
     }
 
+    /// The network can go for longer than that, with nothing to show it on this end.
+    func testAStopIsKeptUpThroughALongSilence() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        wait(0.2)
+        fake.silent = true
+        ptz.stopDrive(camera: cam.id)
+        wait(5)
+        fake.silent = false
+        wait(2) { fake.commands.contains(self.stop) }
+        XCTAssertTrue(fake.commands.contains(stop), "gave up on the stop")
+    }
+
     /// Sending it again must not cut short a move that came after it.
     func testALostStopGivesWayToANewMove() throws {
         let (fake, ptz, cam) = try start()
@@ -208,7 +222,7 @@ final class BirdDogTests: XCTestCase {
     /// Any of the exposure answers can be lost; the others must still go where they belong.
     func testALostExposureAnswerIsAskedForAgain() throws {
         let (fake, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil }
         for ask: [UInt8] in [[0x81, 0x09, 0x04, 0x4A, 0xFF], [0x81, 0x09, 0x04, 0x39, 0xFF], [0x81, 0x09, 0x04, 0x35, 0xFF]] {
             let had = fake.lost.count
             fake.lose(ask, times: 1)
@@ -289,7 +303,9 @@ final class BirdDogTests: XCTestCase {
         wait(3) { ptz.exposure[cam.id] != nil }
         let fiftieth: [UInt8] = [0x81, 0x01, 0x04, 0x4A, 0, 0, 0, 6, 0xFF]
         ptz.setExposure(PTZExposure(shutter: 50), camera: cam.id)
+        ptz.setExposure(PTZExposure(wb: "daylight"), camera: cam.id)      // nothing to wait for
         wait(0.5)
+        XCTAssertTrue(fake.commands.contains([0x81, 0x01, 0x04, 0x35, 0x02, 0xFF]))
         XCTAssertFalse(fake.commands.contains(fiftieth))
         fake.format = "1080p50"
         wait(3) { fake.commands.contains(fiftieth) }
@@ -299,7 +315,7 @@ final class BirdDogTests: XCTestCase {
     /// Saving an exposure waits for the camera's answers, and says so if they never come.
     func testSavingAnExposureWaitsForIt() throws {
         let (fake, ptz, cam) = try start()
-        wait(3) { ptz.exposure[cam.id] != nil }
+        wait(3) { ptz.exposure[cam.id]?.value.shutter != nil }
         fake.lose([0x81, 0x09, 0x04, 0x4B, 0xFF], times: 2)
         var worked: Bool?
         ptz.saveShot("Lost", camera: cam.id, kind: .exposure) { worked = $0 }
@@ -319,7 +335,8 @@ final class BirdDogTests: XCTestCase {
     func testTheFrameRateIsAskedForUntilItAnswers() throws {
         let (fake, ptz, cam) = try start(format: "")
         wait(3) { ptz.exposure[cam.id] != nil }
-        XCTAssertEqual(ptz.exposure[cam.id]?.value.shutter, 125)
+        XCTAssertNil(ptz.exposure[cam.id]?.value.shutter)     // not known yet, so not guessed
+        XCTAssertEqual(ptz.exposure[cam.id]?.shutterList, [])
         fake.format = "1080p50"
         wait(7) { ptz.exposure[cam.id]?.value.shutter == 120 }
         XCTAssertEqual(ptz.exposure[cam.id]?.value.shutter, 120)

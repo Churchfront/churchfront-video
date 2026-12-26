@@ -541,7 +541,7 @@ final class VISCALink: PTZLink {
     /// BirdDog: the connection has gone and the next one isn't up, so nothing sent will arrive.
     private var down = false
     /// BirdDog: a change of shutter speed waiting for the frame rate, which says what speeds it has.
-    private var held: PTZExposure?, heldAsk = 0
+    private var held: Int?, heldAsk = 0
     private var zoomWaiters: [(Int?) -> Void] = []
     /// For comparison tests only: CUEVIDEO_VISCA_NAGLE=1 leaves TCP's Nagle delay on, as before.
     private let nagle = ProcessInfo.processInfo.environment["CUEVIDEO_VISCA_NAGLE"] == "1"
@@ -684,10 +684,16 @@ final class VISCALink: PTZLink {
             self?.queue.async {
                 guard let self, let f, !self.formatKnown else { return }
                 self.formatKnown = true
-                defer { if let h = self.held { self.held = nil; self.setExposure(h) } }
+                defer {
+                    // The nearest there is: it may have been picked before the choices were known.
+                    if let h = self.held {
+                        self.held = nil
+                        self.setExposure(PTZExposure(shutter: self.units.shutter.values.min { abs($0 - h) < abs($1 - h) }))
+                    }
+                }
                 let fifty = BirdDogAPI.isFiftyHz(f)
                 guard fifty != (self.units.shutter[6] == 50) else {
-                    if self.got == Inq.exposure { self.exposureDone(true) }
+                    if self.got == Inq.exposure { self.finishReading() }   // now with its shutter speed
                     return
                 }
                 self.units = .birdDogP200(fiftyHz: fifty)
@@ -764,12 +770,15 @@ final class VISCALink: PTZLink {
     }
 
     /// Sends a drive or zoom again if the camera hasn't acknowledged it, for up to 3 seconds
-    /// (12 while it says it's busy), unless something newer has taken its place.
+    /// (12 while it says it's busy), unless something newer has taken its place. A stop is kept
+    /// up, once a second, for as long as it takes: the network can go for a while and come back
+    /// with the camera still moving.
     private func confirm(_ cmd: Cmd, _ n: UInt32) {
-        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+        let slow = (latest[cmd]?.tries ?? 0) >= 10
+        queue.asyncAfter(deadline: .now() + (slow ? 1 : 0.3)) { [weak self] in
             guard let self, self.conn != nil, let l = self.latest[cmd], l.seq == n else { return }
             if self.down { self.confirm(cmd, n); return }   // `start` sees to it
-            guard l.tries < l.limit else { self.gaveUp(cmd, l.bytes); return }
+            guard l.tries < l.limit || (self.acknowledges && Self.isStop(l.bytes)) else { self.gaveUp(cmd, l.bytes); return }
             guard !self.inFlight.contains(cmd) else { self.confirm(cmd, n); return }
             self.transmit(l.bytes, cmd, queued: Date(), dropped: 0, tries: l.tries + 1, limit: l.limit)
         }
@@ -793,6 +802,14 @@ final class VISCALink: PTZLink {
         b.count > 3 && ((b[2] == 0x06 && (b[3] == 0x02 || b[3] == 0x04)) || (b[2] == 0x04 && b[3] == 0x47))
     }
 
+    /// Takes what a BirdDog has finished with off the list. By its number where it has one: a
+    /// late reply can name a socket that has since been given to something else.
+    private func finished(_ socket: UInt8, _ number: UInt32?) -> (cmd: Cmd, bytes: [UInt8], seq: UInt32, tries: Int, limit: Int)? {
+        guard numbered, let number else { return running.removeValue(forKey: socket) }
+        guard let at = running.first(where: { $0.value.seq == number })?.key else { return nil }
+        return running.removeValue(forKey: at)
+    }
+
     /// Something the camera had taken on didn't work out. If nothing newer has been asked of it,
     /// a stop is sent again, and a move to a place ends in a stop.
     private func failed(_ r: (cmd: Cmd, bytes: [UInt8], seq: UInt32, tries: Int, limit: Int)) {
@@ -810,10 +827,10 @@ final class VISCALink: PTZLink {
 
     /// A BirdDog is about to be sent to a preset by HTTP: a stop still waiting, or waiting to
     /// be sent again, mustn't cut that short.
-    private func takeOver(zoom: Bool) {
+    private func takeOver() {
         guard camera.proto == .birdDog else { return }
         lastDrive = nil; latest[.drive] = nil; waiting[.drive] = nil; newest[.drive] = nil
-        if zoom { latest[.zoom] = nil; waiting[.zoom] = nil; newest[.zoom] = nil }
+        latest[.zoom] = nil; waiting[.zoom] = nil; newest[.zoom] = nil
     }
 
     /// Calls back once the camera has acknowledged every drive and zoom, or after a second.
@@ -905,8 +922,10 @@ final class VISCALink: PTZLink {
             let d = driveMoves, z = zoomMoves
             settled { [weak self] in
                 guard let self else { return }
-                guard self.driveMoves == d else { self.standDown(drive: d, zoom: z); return }
-                self.takeOver(zoom: self.zoomMoves == z)
+                // Something newer was asked for meanwhile: the preset is out of date, but
+                // whatever was going on before it still has to stop.
+                guard self.driveMoves == d, self.zoomMoves == z else { self.standDown(drive: d, zoom: z); return }
+                self.takeOver()
                 api.recall(n) { [weak self] worked in
                     self?.queue.async {
                         if !worked { self?.standDown(drive: d, zoom: z) }
@@ -1008,7 +1027,11 @@ final class VISCALink: PTZLink {
                 if c.cmd == .drive { onDriveTiming?(DriveTiming(queued: c.queued, sent: c.sent, ack: Date(), dropped: c.dropped)) }
                 continue
             }
-            if type == 0x50, socket != 0 { sockets[socket] = nil; running[socket] = nil; continue }   // a command completed
+            if type == 0x50, socket != 0 {                                     // a command completed
+                sockets[socket] = nil
+                _ = finished(socket, number)
+                continue
+            }
             if type == 0x60 {
                 let code = m.count > 3 ? m[2] : 0
                 // A BirdDog can name a socket when turning down a command it never acknowledged:
@@ -1016,7 +1039,7 @@ final class VISCALink: PTZLink {
                 let refused = number.map { n in unacked.contains { $0.seq == n } } ?? false
                 if socket != 0, !refused {                                     // that command failed
                     sockets[socket] = nil
-                    if let r = running.removeValue(forKey: socket) { failed(r) }
+                    if let r = finished(socket, number) { failed(r) }
                     continue
                 }
                 if let number, let i = pending.firstIndex(where: { $0.seq == number }) { pending.remove(at: i); continue }
@@ -1112,9 +1135,12 @@ final class VISCALink: PTZLink {
         reading.shutterList = units.shutter.values.sorted()
         reading.irisList = units.iris.values.sorted()
         lastExposure = reading
-        onExposure?(reading)
-        // A BirdDog's shutter speeds depend on its frame rate, so it isn't sure until that's known.
-        if camera.proto != .birdDog || formatKnown { exposureDone(true) }
+        // A BirdDog's shutter speeds depend on its frame rate: none are given until that's known.
+        let sure = camera.proto != .birdDog || formatKnown
+        var told = reading
+        if !sure { told.value.shutter = nil; told.shutterList = [] }
+        onExposure?(told)
+        if sure { exposureDone(true) }
     }
 
     private func exposureDone(_ worked: Bool) {
@@ -1177,13 +1203,10 @@ final class VISCALink: PTZLink {
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.readExposure() }
     }
 
-    /// Keeps a change for when the frame rate is known. After five seconds it's too late to be
+    /// Keeps a shutter speed for when the frame rate is known. After five seconds it's too late to be
     /// wanted: it's dropped, and what the camera really has is shown again.
-    private func hold(_ e: PTZExposure) {
-        var h = held ?? PTZExposure()
-        h.gain = e.gain ?? h.gain; h.shutter = e.shutter ?? h.shutter; h.iris = e.iris ?? h.iris
-        if e.hasWhiteBalance { h.wb = e.wb; h.kelvin = e.kelvin }
-        held = h
+    private func hold(shutter s: Int) {
+        held = s
         heldAsk &+= 1
         let n = heldAsk
         for i in 0..<5 {
@@ -1203,9 +1226,11 @@ final class VISCALink: PTZLink {
     /// setting any of gain, shutter or iris puts the camera in manual exposure. So the
     /// picture doesn't jump, the other two are set to what the camera had them at.
     func setExposure(_ e: PTZExposure) {
-        if camera.proto == .birdDog, !formatKnown, e.shutter != nil || held != nil {
-            hold(e)
-            return
+        var e = e
+        if camera.proto == .birdDog, !formatKnown, let s = e.shutter {
+            hold(shutter: s)
+            e.shutter = nil
+            guard e.hasExposure || e.hasWhiteBalance else { return }
         }
         func direct(_ op: UInt8, _ v: Int) { send([0x81, 0x01, 0x04, op, 0x00, 0x00, UInt8((v >> 4) & 0x0F), UInt8(v & 0x0F), 0xFF]) }
         if e.hasExposure {
