@@ -120,13 +120,14 @@ final class StepDriveTests: XCTestCase {
         XCTAssertEqual(AutoTracker.searchSpeed(gone: 13, turned: 0, wide: 40), 0)
     }
 
-    /// It widens out to look for them, unless the volunteer has zoomed: then it leaves the zoom be.
-    func testAManualZoomEndsTheWidening() {
-        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 14, wide: 40, byHand: false), -0.7)
-        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 0, fov: 14, wide: 40, byHand: false), 0)   // looks where they were first
-        XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: 0, fov: 14, wide: 40, byHand: false), -0.7)
-        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 41, wide: 40, byHand: false), 0)
-        for dir in -1...1 { XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: dir, fov: 14, wide: 40, byHand: true), 0) }
+    /// It widens out to look for them, unless the volunteer has zoomed or
+    /// zoom-to-hold-size is off: then it leaves the zoom be.
+    func testWideningOnlyWhenAllowed() {
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 14, wide: 40, allowed: true), -0.7)
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 0, fov: 14, wide: 40, allowed: true), 0)   // looks where they were first
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: 0, fov: 14, wide: 40, allowed: true), -0.7)
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 41, wide: 40, allowed: true), 0)
+        for dir in -1...1 { XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: dir, fov: 14, wide: 40, allowed: false), 0) }
     }
 
     /// On the way back every speed sent is 0, but the camera is moving: losing the picture must stop it.
@@ -154,6 +155,29 @@ final class StepDriveTests: XCTestCase {
             XCTAssertEqual(Double(p.eye.y), eye, accuracy: 0.02)
             XCTAssertEqual(p.scale!, scale, accuracy: 0.03)
         }
+    }
+
+    /// A head with no shoulders in view has no size of its own: its face gives it one.
+    func testAFaceMeasuresABodyThatCannotBe() {
+        let face = CGRect(x: 0.45, y: 0.2, width: 0.14, height: 0.25)
+        let inIt = CGPoint(x: 0.52, y: 0.27)
+        func body(_ eye: CGPoint, _ scale: Double?) -> TrackedPerson {
+            let r = CGRect(x: eye.x - 0.05, y: eye.y - 0.05, width: 0.1, height: 0.1)
+            return TrackedPerson(box: r, core: r, eye: eye, scale: scale)
+        }
+        var people = [body(inIt, nil), body(CGPoint(x: 0.1, y: 0.3), nil)]
+        XCTAssertTrue(TrackedPerson.match([face], to: &people).isEmpty)
+        XCTAssertEqual(people[0].scale ?? 0, 0.32, accuracy: 0.001)
+        XCTAssertEqual(people[0].eye, inIt)          // the body's own eyes are kept
+        XCTAssertFalse(people[0].faceOnly)
+        XCTAssertNil(people[1].scale)                // someone else's face
+        // One that was measured keeps its own size, and its face isn't a second person.
+        people = [body(inIt, 0.3)]
+        XCTAssertTrue(TrackedPerson.match([face], to: &people).isEmpty)
+        XCTAssertEqual(people[0].scale, 0.3)
+        // A face with no body near it is left to be a person by itself.
+        people = [body(CGPoint(x: 0.1, y: 0.3), nil)]
+        XCTAssertEqual(TrackedPerson.match([face], to: &people), [face])
     }
 
     /// Small leans and sways on a close shot, with the wider margin it's given: no wandering.

@@ -109,6 +109,27 @@ struct TrackedPerson {
         return TrackedPerson(box: core, core: core, eye: eye, scale: scale, faceOnly: true)
     }
 
+    /// Gives each face to the body it belongs to, and returns the faces that have none. A body
+    /// with a head but nothing to measure its size by, as on a close shot that cuts off the
+    /// shoulders, gets its size from the face.
+    static func match(_ faces: [CGRect], to people: inout [TrackedPerson]) -> [CGRect] {
+        faces.filter { f in
+            let near = f.insetBy(dx: -f.width * 0.3, dy: -f.height * 0.3)
+            let own = people.indices.filter { near.contains(people[$0].eye) }
+            guard !own.isEmpty else { return true }
+            // Already measured by one of them: that's the better measure.
+            guard own.allSatisfy({ people[$0].scale == nil }) else { return false }
+            let p = from(face: f)
+            func away(_ i: Int) -> Double { hypot(people[i].eye.x - p.eye.x, people[i].eye.y - p.eye.y) }
+            if let i = own.min(by: { away($0) < away($1) }) {
+                people[i].scale = p.scale
+                people[i].core = p.core
+                people[i].box = people[i].box.union(p.core)
+            }
+            return false
+        }
+    }
+
     var size: ShotSize? { ShotSize.classify(scale: scale, anklesInShot: anklesInShot, hipsInShot: hipsInShot) }
 }
 
@@ -423,7 +444,7 @@ final class AutoTracker: ObservableObject {
             if let l = ls, let r = rs, let sc = scale, sc > 0.005 { p.shoulderSpan = Double(abs(l.x - r.x)) * 16 / 9 / sc }
             found.append(p)
         }
-        faces.removeAll { f in found.contains { f.insetBy(dx: -f.width * 0.3, dy: -f.height * 0.3).contains($0.eye) } }
+        faces = TrackedPerson.match(faces, to: &found)
         // People too small or turned away for landmarks still show as a body: follow them by
         // their outline (no shot size or zoom from these).
         for r in rects.results ?? [] where r.confidence > 0.3 {
@@ -864,28 +885,33 @@ final class AutoTracker: ObservableObject {
             // Where they were heading in the picture when last seen, not the smoothed place.
             s.wentTo = Self.wentWhere(eyeX: s.lastEye.map { Double($0.p.x) + s.imgVX * 0.4 } ?? 0.5, walking: s.walkW)
             s.turned = 0
+            s.wentBack = false
             s.widenTo = config.trackZoom ? min(45, max(s.fov, s.fov * 2.5, 40)) : s.fov
             s.panning = false; s.tilting = false; s.zooming = false
             s.stepPan = StepDrive(); s.stepTilt = StepDrive()
         }
         let dir = s.wentTo!, wide = s.widenTo!
         let pan = Double(dir) * Self.searchSpeed(gone: gone, turned: s.turned, wide: wide)
+        // Asked every time: the setting can be switched off, or the volunteer can zoom, part way.
+        let mayZoom = config.trackZoom && s.manualZoomAt == nil
+        if !mayZoom, s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
         // Off one side: out straight away. Otherwise look where they were for a moment first.
-        let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide, byHand: s.manualZoomAt != nil)
+        let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide, allowed: mayZoom)
         send(&s, pan * 100, 0, zoom)
         if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let p = s.lastGood {
             // Back where they were (still wide, if it widened, or as the volunteer zoomed it).
             s.wentBack = true
             s.returning = true
-            s.returningZoom = dir == 0 && s.manualZoomAt == nil
+            s.returningZoom = dir == 0 && mayZoom
             ptz.trackGo(to: p, zoom: s.returningZoom, camera: s.camera)
         }
     }
 
-    /// Zoom while looking for them: out until it's `wide`, but not once the volunteer has
-    /// zoomed. Then the size is theirs until the person is found (see `steer`).
-    static func searchZoom(gone: Double, dir: Int, fov: Double, wide: Double, byHand: Bool) -> Double {
-        !byHand && fov < wide && gone > (dir == 0 ? 3 : 1) && gone < 12 ? -0.7 : 0
+    /// Zoom while looking for them: out until it's `wide`. Not `allowed` with zoom-to-hold-size
+    /// off, or once the volunteer has zoomed: then the size is theirs until the person is
+    /// found (see `steer`).
+    static func searchZoom(gone: Double, dir: Int, fov: Double, wide: Double, allowed: Bool) -> Double {
+        allowed && fov < wide && gone > (dir == 0 ? 3 : 1) && gone < 12 ? -0.7 : 0
     }
 
     /// Which way someone went: off the side they were nearest, or else the way they were
