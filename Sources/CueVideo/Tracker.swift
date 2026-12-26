@@ -311,6 +311,7 @@ final class AutoTracker: ObservableObject {
         pictures[camera.id] = picture
         picture.retain()
         feeds[camera.id] = picture.frames.sink { [weak self] img in self?.frame(img, camera.id) }
+        if steps(camera.id) != nil { look(camera.id) }   // nothing moves until this answers
         if timer == nil {
             timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
         }
@@ -366,18 +367,21 @@ final class AutoTracker: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy.remove(id)
-                self.update(id, people)
+                // Couldn't look: no news, so nothing to go after. If it goes on, `tick` stops the
+                // camera, as when the picture stops coming in.
+                if let people { self.update(id, people) }
             }
         }
     }
 
-    /// People in a frame, with their landmarks where Vision can see them.
-    static func detect(_ img: CGImage) -> [TrackedPerson] {
+    /// People in a frame, with their landmarks where Vision can see them. Nil if it couldn't
+    /// look, which isn't the same as no one being there.
+    static func detect(_ img: CGImage) -> [TrackedPerson]? {
         let pose = VNDetectHumanBodyPoseRequest()
         let rects = VNDetectHumanRectanglesRequest()
         rects.upperBodyOnly = true
         let faceFinder = VNDetectFaceRectanglesRequest()
-        do { try VNImageRequestHandler(cgImage: img).perform([pose, rects, faceFinder]) } catch { return [] }
+        do { try VNImageRequestHandler(cgImage: img).perform([pose, rects, faceFinder]) } catch { return nil }
         // Only faces big enough to be a close shot: small ones are the pose's job, and more
         // likely to be a picture on the wall.
         var faces = (faceFinder.results ?? []).filter { $0.confidence >= 0.5 && $0.boundingBox.height >= 0.12 }
@@ -471,8 +475,10 @@ final class AutoTracker: ObservableObject {
         guard var s = sessions[id] else { return }
         let now = Date()
         let everyone = people
-        // A face with no body to it only counts when there's no one else to follow.
-        let bodies = people.filter { !$0.faceOnly }
+        // A face with no body to it only counts when there's no one else to follow. On a P200,
+        // that's no one it could be: a plant that passes for a tiny body mustn't hide the face.
+        let known = steps(id) == nil ? nil : s.headSize
+        let bodies = people.filter { !$0.faceOnly && Self.rightSize(scale: $0.scale, fov: s.fov, known: known, least: 0.25) }
         let people = bodies.isEmpty ? people : bodies
         s.people = people
         s.lastFrame = now
@@ -594,7 +600,8 @@ final class AutoTracker: ObservableObject {
             s.eye = CGPoint(x: o.x + (next.eye.x - o.x) * 0.5, y: o.y + (next.eye.y - o.y) * 0.4)
             if let n = next.scale { s.scale = s.scale.map { $0 + (n - $0) * 0.08 } ?? n }
             if let z = next.size { s.seen = z }
-            steer(&s, next)
+            // Until it's said how far it's zoomed in, there's no telling how far a move would go.
+            if !few || s.fovKnown { steer(&s, next) }
         } else {
             // A camera whose slowest tilt crosses a tight shot in a second or two can't be left
             // running on old news as long as one that glides.
@@ -907,7 +914,7 @@ final class AutoTracker: ObservableObject {
         if !mayZoom, s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
         // Off one side: out straight away. Otherwise look where they were for a moment first.
         let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide,
-                                   allowed: mayZoom && s.holdScale != nil)   // with no size to go back to, it would stay wide
+                                   allowed: mayZoom && s.fovKnown && s.holdScale != nil)   // with no size to go back to, it would stay wide
         send(&s, pan * 100, 0, zoom)
         if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let p = s.lastGood {
             // Back where they were (still wide, if it widened, or as the volunteer zoomed it).

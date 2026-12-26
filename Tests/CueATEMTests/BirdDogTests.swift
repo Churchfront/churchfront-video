@@ -224,6 +224,37 @@ final class BirdDogTests: XCTestCase {
         }
     }
 
+    /// A preset that doesn't happen must leave the camera standing.
+    func testAFailedPresetStopsTheCamera() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        fake.refusing = true
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        ptz.recall(3, camera: cam.id)
+        wait(3) { fake.commands.contains(self.stop) }
+        XCTAssertEqual(fake.posts.count, 1)
+        XCTAssertTrue(fake.commands.contains(stop), "left moving")
+    }
+
+    /// Saving an exposure waits for the camera's answers, and says so if they never come.
+    func testSavingAnExposureWaitsForIt() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil }
+        fake.lose([0x81, 0x09, 0x04, 0x4B, 0xFF], times: 2)
+        var worked: Bool?
+        ptz.saveShot("Lost", camera: cam.id, kind: .exposure) { worked = $0 }
+        wait(4) { worked != nil }
+        XCTAssertEqual(worked, true)
+        XCTAssertEqual(fake.lost.count, 2)
+        XCTAssertEqual(ptz.cameras.first?.shots.first?.exposure?.iris, 680)
+        fake.silent = true
+        worked = nil
+        ptz.saveShot("Never", camera: cam.id, kind: .exposure) { worked = $0 }
+        wait(6) { worked != nil }
+        XCTAssertEqual(worked, false)
+        XCTAssertEqual(ptz.cameras.first?.shots.count, 1)
+    }
+
     /// The web API can be slower to start than the rest of the camera.
     func testTheFrameRateIsAskedForUntilItAnswers() throws {
         let (fake, ptz, cam) = try start(format: "")
@@ -267,7 +298,7 @@ final class FakeBirdDog {
     private let udp: NWListener, tcp: NWListener
     private let queue = DispatchQueue(label: "fake.birddog")
     private let lock = NSLock()
-    private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false, _heard = 0
+    private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false, _refusing = false, _heard = 0
     private var _format: String, _losing: (what: [UInt8], times: Int)?, _lost: [[UInt8]] = []
     let port: UInt16, apiPort: UInt16
 
@@ -278,6 +309,11 @@ final class FakeBirdDog {
     var format: String {
         get { lock.lock(); defer { lock.unlock() }; return _format }
         set { lock.lock(); _format = newValue; lock.unlock() }
+    }
+    /// Whether its web API turns down every POST.
+    var refusing: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _refusing }
+        set { lock.lock(); _refusing = newValue; lock.unlock() }
     }
     /// Loses this message on its way here, so many times.
     func lose(_ what: [UInt8], times: Int) { lock.lock(); _losing = (what, times); lock.unlock() }
@@ -365,7 +401,8 @@ final class FakeBirdDog {
             else if path == "/about" { body = #"{"HardwareVersion":"BirdDog P200A4_A5","HostName":"camera-a"}"# }
             else if path == "/big" { body = String(repeating: "x", count: 200_000) }
             else if path == "/encodesetup", !self.format.isEmpty { body = "{\"VideoFormat\":\"\(self.format)\"}" }
-            let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            let status = post && self.refusing ? "500 Internal Server Error" : "200 OK"
+            let reply = "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             c.send(content: Data(reply.utf8), completion: .contentProcessed { _ in c.cancel() })
         }
     }

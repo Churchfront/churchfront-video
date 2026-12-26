@@ -153,7 +153,7 @@ final class AppearanceTests: XCTestCase {
     }
 
     func testNoPeopleInAnEmptyPicture() {
-        XCTAssertTrue(AutoTracker.detect(picture()).isEmpty)
+        XCTAssertTrue((AutoTracker.detect(picture()) ?? []).isEmpty)
         XCTAssertNotNil(StageScan.thumb(picture(), CGRect(x: 0.2, y: 0.2, width: 0.2, height: 0.5)))
     }
 }
