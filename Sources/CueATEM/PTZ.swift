@@ -682,7 +682,7 @@ final class VISCALink: PTZLink {
         guard !formatKnown else { return }
         api?.videoFormat { [weak self] f in
             self?.queue.async {
-                guard let self, let f, !self.formatKnown else { return }
+                guard let self, let f, let fifty = BirdDogAPI.isFiftyHz(f), !self.formatKnown else { return }
                 self.formatKnown = true
                 defer {
                     // The nearest there is: it may have been picked before the choices were known.
@@ -691,7 +691,6 @@ final class VISCALink: PTZLink {
                         self.setExposure(PTZExposure(shutter: self.units.shutter.values.min { abs($0 - h) < abs($1 - h) }))
                     }
                 }
-                let fifty = BirdDogAPI.isFiftyHz(f)
                 guard fifty != (self.units.shutter[6] == 50) else {
                     if self.got == Inq.exposure { self.finishReading() }   // now with its shutter speed
                     return
@@ -778,7 +777,7 @@ final class VISCALink: PTZLink {
         queue.asyncAfter(deadline: .now() + (slow ? 1 : 0.3)) { [weak self] in
             guard let self, self.conn != nil, let l = self.latest[cmd], l.seq == n else { return }
             if self.down { self.confirm(cmd, n); return }   // `start` sees to it
-            guard l.tries < l.limit || (self.acknowledges && Self.isStop(l.bytes)) else { self.gaveUp(cmd, l.bytes); return }
+            guard l.tries < l.limit || Self.isStop(l.bytes) else { self.gaveUp(cmd, l.bytes); return }
             guard !self.inFlight.contains(cmd) else { self.confirm(cmd, n); return }
             self.transmit(l.bytes, cmd, queued: Date(), dropped: 0, tries: l.tries + 1, limit: l.limit)
         }
@@ -833,9 +832,11 @@ final class VISCALink: PTZLink {
         latest[.zoom] = nil; waiting[.zoom] = nil; newest[.zoom] = nil
     }
 
-    /// Calls back once the camera has acknowledged every drive and zoom, or after a second.
-    private func settled(by end: Date = Date().addingTimeInterval(1), _ then: @escaping () -> Void) {
-        if (latest.isEmpty && inFlight.isEmpty && waiting.isEmpty) || Date() > end { then(); return }
+    /// Calls back once the camera has acknowledged every drive and zoom, or after a second
+    /// with false.
+    private func settled(by end: Date = Date().addingTimeInterval(1), _ then: @escaping (Bool) -> Void) {
+        let all = latest.isEmpty && inFlight.isEmpty && waiting.isEmpty
+        if all || Date() > end { then(all); return }
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.settled(by: end, then) }
     }
 
@@ -920,11 +921,14 @@ final class VISCALink: PTZLink {
             // A preset goes by HTTP, which can fail while VISCA works. So any stop on its way
             // gets there first, and if the preset doesn't happen the camera is left standing.
             let d = driveMoves, z = zoomMoves
-            settled { [weak self] in
+            settled { [weak self] all in
                 guard let self else { return }
                 // Something newer was asked for meanwhile: the preset is out of date, but
                 // whatever was going on before it still has to stop.
-                guard self.driveMoves == d, self.zoomMoves == z else { self.standDown(drive: d, zoom: z); return }
+                guard self.driveMoves == d, self.zoomMoves == z,
+                      // Nor is it sent while a stop can't get through. (A camera that never
+                      // acknowledges anything can't say, so that one is sent.)
+                      all || !self.acknowledges else { self.standDown(drive: d, zoom: z); return }
                 self.takeOver()
                 api.recall(n) { [weak self] worked in
                     self?.queue.async {
@@ -1023,7 +1027,7 @@ final class VISCALink: PTZLink {
                 if let l = latest[c.cmd], l.seq == c.seq {
                     running[socket] = (c.cmd, l.bytes, l.seq, l.tries, l.limit)
                     latest[c.cmd] = nil
-                } else { running[socket] = nil }
+                } else if let r = running[socket], r.seq < c.seq { running[socket] = nil }   // not if this one's late
                 if c.cmd == .drive { onDriveTiming?(DriveTiming(queued: c.queued, sent: c.sent, ack: Date(), dropped: c.dropped)) }
                 continue
             }
@@ -1199,6 +1203,7 @@ final class VISCALink: PTZLink {
 
     func autoExposure() {
         held = nil
+        if camera.proto == .birdDog { aeMode = 0x00 }
         send([0x81, 0x01, 0x04, 0x39, 0x00, 0xFF])
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.readExposure() }
     }
@@ -1236,6 +1241,8 @@ final class VISCALink: PTZLink {
         if e.hasExposure {
             let had = aeMode == 0x03 ? nil : lastExposure?.value
             send([0x81, 0x01, 0x04, 0x39, 0x03, 0xFF])
+            // Manual from here on, so another change before it's read back doesn't undo this one.
+            if camera.proto == .birdDog { aeMode = 0x03 }
             if let v = e.shutter ?? had?.shutter, let p = units.position(of: v, in: units.shutter) { direct(0x4A, p) }
             if let v = e.iris ?? had?.iris, let p = units.position(of: v, in: units.iris) { direct(0x4B, p) }
             if let v = e.gain ?? had?.gain {
@@ -1306,7 +1313,12 @@ public final class BirdDogAPI {
     func videoFormat(_ done: @escaping (String?) -> Void) { get("encodesetup") { done($0?["VideoFormat"] as? String) } }
 
     /// Whether a video format such as 1080p25 or 1080i50 uses the 50 Hz shutter speeds.
-    static func isFiftyHz(_ format: String) -> Bool { format.hasSuffix("25") || format.hasSuffix("50") }
+    /// Nil for anything that doesn't end in a frame rate, as when the camera is still starting.
+    public static func isFiftyHz(_ format: String) -> Bool? {
+        let rate = String(format.reversed().prefix { $0.isNumber || $0 == "." }.reversed())
+        if ["25", "50", "100"].contains(rate) { return true }
+        return ["23.98", "23.976", "24", "29.97", "30", "59.94", "60", "119.88", "120"].contains(rate) ? false : nil
+    }
 
     private func post(_ path: String, _ body: [String: String], _ done: @escaping (Bool) -> Void = { _ in }) {
         guard let url = URL(string: base + path) else { done(false); return }

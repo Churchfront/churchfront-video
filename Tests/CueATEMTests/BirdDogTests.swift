@@ -205,6 +205,41 @@ final class BirdDogTests: XCTestCase {
         XCTAssertTrue(fake.commands.contains(stop), "gave up on the stop")
     }
 
+    /// Nor does it depend on the camera having been heard to take the drive.
+    func testAStopIsKeptUpWhenTheDriveWasNeverAcknowledged() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        fake.answer([0x81, 0x01, 0x06, 0x01, 21, 1, 0x02, 0x03, 0xFF], with: [])
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        wait(0.1)
+        fake.silent = true
+        ptz.stopDrive(camera: cam.id)
+        wait(5)
+        fake.silent = false
+        wait(2) { fake.commands.contains(self.stop) }
+        XCTAssertTrue(fake.commands.contains(stop), "gave up on the stop")
+    }
+
+    /// A preset isn't sent while a stop can't get through: the stop comes first.
+    func testAPresetDoesNotReplaceAStopThatIsNotGettingThrough() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        wait(0.2)
+        fake.lose(stop, times: 6)
+        ptz.stopDrive(camera: cam.id)
+        ptz.recall(3, camera: cam.id)
+        wait(4) { fake.commands.contains(self.stop) }
+        XCTAssertTrue(fake.commands.contains(stop))
+        XCTAssertTrue(fake.posts.isEmpty)
+    }
+
+    func testFrameRates() {
+        for f in ["1080p25", "1080i50", "2160p50"] { XCTAssertEqual(BirdDogAPI.isFiftyHz(f), true, f) }
+        for f in ["1080p59.94", "1080p29.97", "720p60", "1080p24"] { XCTAssertEqual(BirdDogAPI.isFiftyHz(f), false, f) }
+        for f in ["", "none", "1080p"] { XCTAssertNil(BirdDogAPI.isFiftyHz(f), f) }
+    }
+
     /// Sending it again must not cut short a move that came after it.
     func testALostStopGivesWayToANewMove() throws {
         let (fake, ptz, cam) = try start()

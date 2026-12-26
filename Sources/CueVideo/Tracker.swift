@@ -1014,8 +1014,9 @@ final class AutoTracker: ObservableObject {
     private func tick() {
         let now = Date()
         for id in sessions.keys { if steps(id) != nil { look(id) } else if isVISCA(id) { readZoom(id) } else { poll(id) } }
-        for (id, var s) in sessions where now.timeIntervalSince(s.lastFrame) > 0.6 && s.moving {
-            hold(&s)
+        // Standing still, there's nothing to stop, but it isn't following anyone any more.
+        for (id, var s) in sessions where now.timeIntervalSince(s.lastFrame) > 0.6 && (s.moving || s.phase == .following) {
+            if s.moving { hold(&s) }
             s.phase = .searching
             sessions[id] = s
         }
