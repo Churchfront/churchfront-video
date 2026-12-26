@@ -201,8 +201,11 @@ final class AutoTracker: ObservableObject {
         /// was when it last saw them, to go back to if it loses them.
         var stepPan = StepDrive(), stepTilt = StepDrive()
         var lastGood: PTZPosition?
-        var zoomNow: Int?
         var wentBack = false
+        /// Going back there now: one move the camera finishes by itself, whatever speeds were
+        /// sent last, so it has to be stopped on purpose. Its zoom is separate, because a
+        /// manual zoom takes over from that and not from the pan and tilt.
+        var returning = false, returningZoom = false
         /// How big their head really looks from here, in degrees: the same however it's zoomed.
         var headSize: Double?
         /// Whether the angle of view has been read yet: until then `fov` is only a guess.
@@ -218,6 +221,9 @@ final class AutoTracker: ObservableObject {
         var widenTo: Double?
         /// Since when their landmarks have been hidden and only their outline shows.
         var headAt: Date?
+
+        /// Whether tracking has the camera moving, or may have.
+        var moving: Bool { sentPan != 0 || sentTilt != 0 || sentZoom != 0 || returning || returningZoom }
     }
 
     @Published private(set) var sessions: [UUID: Session] = [:]
@@ -310,8 +316,8 @@ final class AutoTracker: ObservableObject {
         busy.remove(id)
         cameras[id] = nil
         pictures.removeValue(forKey: id)?.release()
-        if s.sentPan != 0 || s.sentTilt != 0 { ptz.trackDrive(pan: 0, tilt: 0, camera: id) }
-        if s.sentZoom != 0 { ptz.trackZoom(0, camera: id) }
+        if s.sentPan != 0 || s.sentTilt != 0 || s.returning { ptz.trackDrive(pan: 0, tilt: 0, camera: id) }
+        if s.sentZoom != 0 || s.returningZoom { ptz.trackZoom(0, camera: id) }
         finish(id, "Tracking was stopped.")
         if sessions.isEmpty { timer?.invalidate(); timer = nil }
     }
@@ -324,6 +330,7 @@ final class AutoTracker: ObservableObject {
         s.manualZoomAt = Date()
         s.zooming = false
         s.sentZoom = 0
+        s.returningZoom = false   // theirs now: stopping the way back mustn't stop it
         s.zoomReadAt = nil   // read it once the volunteer's zoom has settled
         sessions[id] = s
     }
@@ -864,13 +871,21 @@ final class AutoTracker: ObservableObject {
         let dir = s.wentTo!, wide = s.widenTo!
         let pan = Double(dir) * Self.searchSpeed(gone: gone, turned: s.turned, wide: wide)
         // Off one side: out straight away. Otherwise look where they were for a moment first.
-        let zoom = s.fov < wide && gone > (dir == 0 ? 3 : 1) && gone < 12 ? -0.7 : 0
+        let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide, byHand: s.manualZoomAt != nil)
         send(&s, pan * 100, 0, zoom)
         if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let p = s.lastGood {
-            // Back where they were (still wide, if it widened).
+            // Back where they were (still wide, if it widened, or as the volunteer zoomed it).
             s.wentBack = true
-            ptz.trackGo(to: PTZPosition(pan: p.pan, tilt: p.tilt, zoom: dir == 0 ? p.zoom : (s.zoomNow ?? p.zoom)), camera: s.camera)
+            s.returning = true
+            s.returningZoom = dir == 0 && s.manualZoomAt == nil
+            ptz.trackGo(to: p, zoom: s.returningZoom, camera: s.camera)
         }
+    }
+
+    /// Zoom while looking for them: out until it's `wide`, but not once the volunteer has
+    /// zoomed. Then the size is theirs until the person is found (see `steer`).
+    static func searchZoom(gone: Double, dir: Int, fov: Double, wide: Double, byHand: Bool) -> Double {
+        !byHand && fov < wide && gone > (dir == 0 ? 3 : 1) && gone < 12 ? -0.7 : 0
     }
 
     /// Which way someone went: off the side they were nearest, or else the way they were
@@ -900,6 +915,9 @@ final class AutoTracker: ObservableObject {
         s.panning = false; s.tilting = false; s.zooming = false
         s.stepPan = StepDrive(); s.stepTilt = StepDrive()
         send(&s, 0, 0, 0)
+        // `send` only sends changes, and on the way back the speeds are already 0.
+        if s.returning { s.returning = false; ptz.trackDriveRaw(pan: 0, tilt: 0, camera: s.camera) }
+        if s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
     }
 
     private func send(_ s: inout Session, _ pan: Double, _ tilt: Double, _ zoom: Double) {
@@ -914,6 +932,7 @@ final class AutoTracker: ObservableObject {
             // Read where the zoom ended up once the camera has stopped.
             if zoom == 0 { s.zoomReadAt = Date().addingTimeInterval(0.4) }
             s.sentZoom = zoom
+            s.returningZoom = false   // this replaces it
             ptz.trackZoom(zoom, camera: s.camera)
         }
     }
@@ -922,7 +941,7 @@ final class AutoTracker: ObservableObject {
     private func tick() {
         let now = Date()
         for id in sessions.keys { if steps(id) != nil { look(id) } else if isVISCA(id) { readZoom(id) } else { poll(id) } }
-        for (id, var s) in sessions where now.timeIntervalSince(s.lastFrame) > 0.6 && (s.sentPan != 0 || s.sentTilt != 0 || s.sentZoom != 0) {
+        for (id, var s) in sessions where now.timeIntervalSince(s.lastFrame) > 0.6 && s.moving {
             hold(&s)
             s.phase = .searching
             sessions[id] = s
@@ -958,7 +977,6 @@ final class AutoTracker: ObservableObject {
         }
         ptz.readShotPosition(camera: id) { [weak self] p in
             guard let self, let p, let s = self.sessions[id] else { return }
-            self.sessions[id]?.zoomNow = p.zoom
             if s.wentTo != nil, let from = s.lastGood { self.sessions[id]?.turned = Double(p.pan - from.pan) / VISCAUnits.birdDogP200().countsPerDegree }
             guard s.phase == .following, Date().timeIntervalSince(s.lastSeen) < 0.15 else { return }
             self.sessions[id]?.lastGood = p

@@ -120,6 +120,25 @@ final class StepDriveTests: XCTestCase {
         XCTAssertEqual(AutoTracker.searchSpeed(gone: 13, turned: 0, wide: 40), 0)
     }
 
+    /// It widens out to look for them, unless the volunteer has zoomed: then it leaves the zoom be.
+    func testAManualZoomEndsTheWidening() {
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 14, wide: 40, byHand: false), -0.7)
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 0, fov: 14, wide: 40, byHand: false), 0)   // looks where they were first
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: 0, fov: 14, wide: 40, byHand: false), -0.7)
+        XCTAssertEqual(AutoTracker.searchZoom(gone: 2, dir: 1, fov: 41, wide: 40, byHand: false), 0)
+        for dir in -1...1 { XCTAssertEqual(AutoTracker.searchZoom(gone: 4, dir: dir, fov: 14, wide: 40, byHand: true), 0) }
+    }
+
+    /// On the way back every speed sent is 0, but the camera is moving: losing the picture must stop it.
+    func testGoingBackCountsAsMoving() {
+        var s = AutoTracker.Session(camera: UUID())
+        XCTAssertFalse(s.moving)
+        s.returning = true
+        XCTAssertTrue(s.moving)
+        s.returning = false; s.returningZoom = true
+        XCTAssertTrue(s.moving)
+    }
+
     /// Side-on, with only an outline: the eyes stay where they were in it.
     func testEyesFromAnOutline() {
         let e = TrackedPerson.eye(in: CGRect(x: 0.25, y: 0, width: 0.46, height: 0.97),

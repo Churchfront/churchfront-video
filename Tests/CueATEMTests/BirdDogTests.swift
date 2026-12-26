@@ -81,6 +81,36 @@ final class BirdDogTests: XCTestCase {
         XCTAssertTrue(fake.commands.contains(stop))
     }
 
+    /// Pan stands still on step 1, so the slowest manual speed has to use step 2.
+    func testTheSlowestManualPanStillMoves() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.manualSpeed = 0.25
+        for (x, way) in [(1.0, UInt8(0x02)), (-1.0, UInt8(0x01))] {
+            ptz.drive(x: x, y: 0, camera: cam.id)
+            let want: [UInt8] = [0x81, 0x01, 0x06, 0x01, 2, 1, way, 0x03, 0xFF]
+            wait(1) { fake.commands.contains(want) }
+            XCTAssertTrue(fake.commands.contains(want), "never sent \(want)")
+        }
+    }
+
+    /// Going back to where someone was last seen leaves the zoom alone when it's asked to.
+    func testGoingBackCanLeaveTheZoomAlone() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        let isZoom: ([UInt8]) -> Bool = { $0.count > 3 && $0[1] == 0x01 && $0[2] == 0x04 && $0[3] == 0x47 }
+        let isMove: ([UInt8]) -> Bool = { $0.count > 3 && $0[1] == 0x01 && $0[2] == 0x06 && $0[3] == 0x02 }
+        let p = PTZPosition(pan: 294, tilt: 5, zoom: 8000)
+        ptz.trackGo(to: p, zoom: false, camera: cam.id)
+        wait(1) { fake.commands.contains(where: isMove) }
+        wait(0.2)
+        XCTAssertTrue(fake.commands.contains(where: isMove))
+        XCTAssertFalse(fake.commands.contains(where: isZoom))
+        ptz.trackGo(to: p, zoom: true, camera: cam.id)
+        wait(1) { fake.commands.contains(where: isZoom) }
+        XCTAssertTrue(fake.commands.contains(where: isZoom))
+    }
+
     func testPositionInDegreesAndInCounts() throws {
         let (_, ptz, cam) = try start()
         wait(3) { ptz.exposure[cam.id] != nil }

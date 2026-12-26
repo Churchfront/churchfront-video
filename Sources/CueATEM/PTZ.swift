@@ -344,8 +344,8 @@ protocol PTZLink: AnyObject {
     func readZoom(_ done: @escaping (Int?) -> Void)
     /// Move straight to a saved position.
     func goTo(_ p: PTZPosition)
-    /// The same, slowly enough to be seen on Live.
-    func goGently(to p: PTZPosition)
+    /// The same, slowly enough to be seen on Live. Without `zoom`, only pan and tilt move.
+    func goGently(to p: PTZPosition, zoom: Bool)
     /// Delete a preset stored on the camera itself. Calls back with nil when it worked, or why not.
     func deletePreset(_ n: Int, _ done: @escaping (String?) -> Void)
     /// Read the exposure now (reported through onExposure).
@@ -357,7 +357,7 @@ protocol PTZLink: AnyObject {
 }
 
 extension PTZLink {
-    func goGently(to p: PTZPosition) { goTo(p) }
+    func goGently(to p: PTZPosition, zoom: Bool) { goTo(p) }
     func readShotPosition(_ done: @escaping (PTZPosition?) -> Void) { readPosition(done) }
     func readZoom(_ done: @escaping (Int?) -> Void) { readPosition { done($0?.zoom) } }
 }
@@ -386,6 +386,8 @@ public struct VISCAUnits {
     public var tiltCountsPerDegree: Double?
     /// The fastest pan and tilt speed steps.
     public var panSpeedMax = 0x18, tiltSpeedMax = 0x14
+    /// The slowest pan speed step that moves the camera at all.
+    public var panSpeedMin = 1
     /// Zoom position when zoomed all the way in.
     public var zoomMax: Double
     /// Horizontal angle of view zoomed all the way out, in degrees, and the lens's zoom ratio.
@@ -438,7 +440,7 @@ public struct VISCAUnits {
             : [1, 2, 4, 8, 15, 30, 60, 90, 100, 125, 180, 250, 350, 500, 725, 1000, 1500, 2000, 3000, 4000, 6000, 10000]
         let gains = [0, 36, 71, 107, 143, 178, 214, 250, 286, 321, 357, 393, 428, 464, 500]
         return VISCAUnits(
-            countsPerDegree: 9.48, tiltCountsPerDegree: 13.12, panSpeedMax: 21, tiltSpeedMax: 18,
+            countsPerDegree: 9.48, tiltCountsPerDegree: 13.12, panSpeedMax: 21, tiltSpeedMax: 18, panSpeedMin: 2,
             zoomMax: 16384, wideFOV: 63.7, zoomRatio: 30,
             fovTable: [(0, 63.7), (2000, 51.9), (4000, 40.1), (6000, 31.2), (8000, 22.9), (9500, 17.7), (11000, 12.9),
                        (12000, 10.1), (13000, 7.8), (14000, 5.9), (15000, 4.5), (16000, 3.1), (16384, 2.4)],
@@ -721,7 +723,7 @@ final class VISCALink: PTZLink {
     }
 
     func drive(pan: Double, tilt: Double) {
-        let ps = pan == 0 ? 1 : max(1, min(units.panSpeedMax, Int((pan * pan * Double(units.panSpeedMax)).rounded())))
+        let ps = pan == 0 ? 1 : max(units.panSpeedMin, min(units.panSpeedMax, Int((pan * pan * Double(units.panSpeedMax)).rounded())))
         let ts = tilt == 0 ? 1 : max(1, min(units.tiltSpeedMax, Int((tilt * tilt * Double(units.tiltSpeedMax)).rounded())))
         let p: UInt8 = pan == 0 ? 0x03 : (pan < 0 ? 0x01 : 0x02)
         let t: UInt8 = tilt == 0 ? 0x03 : (tilt > 0 ? 0x01 : 0x02)
@@ -963,12 +965,12 @@ final class VISCALink: PTZLink {
     /// Straight to a saved shot (in the camera's own counts, from readShotPosition): pan and
     /// tilt together at a brisk speed, and zoom.
     func goTo(_ p: PTZPosition) { go(p, pan: 0x14, tilt: 0x12) }
-    func goGently(to p: PTZPosition) { go(p, pan: 4, tilt: 3) }
+    func goGently(to p: PTZPosition, zoom: Bool) { go(p, pan: 4, tilt: 3, zoom: zoom) }
 
-    private func go(_ p: PTZPosition, pan: UInt8, tilt: UInt8) {
+    private func go(_ p: PTZPosition, pan: UInt8, tilt: UInt8, zoom: Bool = true) {
         func nibbles(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (12 - 4 * $0)) & 0x0F) } }
         send([0x81, 0x01, 0x06, 0x02, pan, tilt] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF])
-        send([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF])
+        if zoom { send([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF]) }
     }
     /// Clears a preset slot on the camera. The camera can't say whether the slot held anything.
     func deletePreset(_ n: Int, _ done: @escaping (String?) -> Void) {
@@ -1506,8 +1508,9 @@ public final class PTZController: ObservableObject {
     /// degree a second), signed, without counting as a manual move.
     public func trackDriveRaw(pan: Int, tilt: Int, camera: UUID) { with(camera) { $0.driveRaw(pan: pan, tilt: tilt) } }
 
-    /// Back to a place auto tracking has been, without counting as a manual move.
-    public func trackGo(to p: PTZPosition, camera: UUID) { with(camera) { $0.goGently(to: p) } }
+    /// Back to a place auto tracking has been (its zoom too, or only pan and tilt), without
+    /// counting as a manual move.
+    public func trackGo(to p: PTZPosition, zoom: Bool, camera: UUID) { with(camera) { $0.goGently(to: p, zoom: zoom) } }
 
     /// Where a camera is now (Canon: pan and tilt in hundredths of a degree, zoom as the
     /// horizontal angle of view in hundredths of a degree), on main; nil if it can't say.
