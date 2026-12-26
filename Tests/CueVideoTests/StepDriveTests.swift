@@ -120,6 +120,33 @@ final class StepDriveTests: XCTestCase {
         XCTAssertEqual(AutoTracker.searchSpeed(gone: 13, turned: 0, wide: 40), 0)
     }
 
+    /// A camera that stops saying where it is still only turns as far as it should.
+    func testTheSearchIsBoundedWithoutPositions() {
+        let t0 = Date(timeIntervalSince1970: 1000)
+        var log: [(at: Date, pan: Double, tilt: Double)] = [], speed = 0.0, went = 0.0
+        for i in 0..<120 {
+            let gone = 0.3 + Double(i) / 10, now = t0.addingTimeInterval(Double(i) / 10)
+            went += speed / 10
+            let turned = AutoTracker.searched(measured: 0, log: log, from: t0, to: now)
+            let next = AutoTracker.searchSpeed(gone: gone, turned: turned, wide: 40)
+            if next != speed { speed = next; log.append((now, next * 100, 0)) }
+        }
+        XCTAssertEqual(went, 36, accuracy: 2)
+        XCTAssertEqual(speed, 0)
+        XCTAssertEqual(AutoTracker.searched(measured: -50, log: log, from: t0, to: t0.addingTimeInterval(1)), 50)
+    }
+
+    /// Someone who can't be measured might be them, so no one else counts as alone.
+    func testAloneMeansNoOneElseItCouldBe() {
+        func person(_ scale: Double?) -> TrackedPerson {
+            TrackedPerson(box: .zero, core: .zero, eye: .zero, scale: scale, outline: scale == nil)
+        }
+        let known = 0.12 * 35
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12)], fov: 35, known: known).count, 1)
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(nil)], fov: 35, known: known).count, 2)
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(0.01)], fov: 35, known: known).count, 1)   // a plant
+    }
+
     /// It widens out to look for them, unless the volunteer has zoomed or
     /// zoom-to-hold-size is off: then it leaves the zoom be.
     func testWideningOnlyWhenAllowed() {

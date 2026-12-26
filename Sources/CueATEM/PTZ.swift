@@ -531,7 +531,7 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case power, panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
+    private enum Inq { case panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
         var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
     private var pending: [(kind: Inq, at: Date)] = []
@@ -603,12 +603,15 @@ final class VISCALink: PTZLink {
         }
     }
 
-    /// Asks a BirdDog for its power state every few seconds, so one that's unplugged shows as
+    /// Asks a BirdDog where it's pointing every few seconds, so one that's unplugged shows as
     /// not answering, and one that's switched on later (or comes back) is picked up by itself.
+    /// Any question would do, but no other has an answer this shape. A power answer looks just
+    /// like the exposure and white balance modes, so one lost on the way would put the next
+    /// exposure read's answers against the wrong questions.
     private func checkAnswering(_ c: NWConnection) {
         guard c === conn else { return }
         if online, Date().timeIntervalSince(lastHeard) > 10 { online = false }
-        ask(.power, [0x81, 0x09, 0x04, 0x00, 0xFF])
+        ask(.panTilt, [0x81, 0x09, 0x06, 0x12, 0xFF])
         queue.asyncAfter(deadline: .now() + 4) { [weak self, weak c] in
             guard let self, let c else { return }
             self.checkAnswering(c)
@@ -868,7 +871,6 @@ final class VISCALink: PTZLink {
             }
             let low = m.count == 7 ? (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F) : Int(m[2])
             switch kind {
-            case .power: break
             case .panTilt, .zoom:
                 if kind == .panTilt { posPanTilt = (word(2), word(6)) } else {
                     posZoom = word(2)

@@ -221,7 +221,7 @@ final class AutoTracker: ObservableObject {
         /// Cameras with only a few speeds (BirdDog): which one each way, and where the camera
         /// was when it last saw them, to go back to if it loses them.
         var stepPan = StepDrive(), stepTilt = StepDrive()
-        var lastGood: PTZPosition?
+        var lastGood: PTZPosition?, lastGoodAt = Date.distantPast
         var wentBack = false
         /// Going back there now: one move the camera finishes by itself, whatever speeds were
         /// sent last, so it has to be stopped on purpose. Its zoom is separate, because a
@@ -235,7 +235,7 @@ final class AutoTracker: ObservableObject {
         var inOutline: (eye: CGPoint, rect: CGRect, at: Date)?
         /// Looking for them: which way they went (-1 left, 1 right, 0 not clear), and how far
         /// the camera has turned from where it last saw them, in degrees.
-        var wentTo: Int?, turned = 0.0
+        var wentTo: Int?, turned = 0.0, searchFrom = Date()
         /// Since when there's been just one person it could be, though they don't look alike.
         var loneSince: Date?, loneAt = Date.distantPast
         /// The angle of view to widen to while looking for them, once it has started.
@@ -470,6 +470,7 @@ final class AutoTracker: ObservableObject {
     private func update(_ id: UUID, _ people: [TrackedPerson]) {
         guard var s = sessions[id] else { return }
         let now = Date()
+        let everyone = people
         // A face with no body to it only counts when there's no one else to follow.
         let bodies = people.filter { !$0.faceOnly }
         let people = bodies.isEmpty ? people : bodies
@@ -534,13 +535,15 @@ final class AutoTracker: ObservableObject {
         if few, gone > 1.5, choice == .wait {
             // Across the room, or in other light, they don't look like they did close up. Just
             // one person there, the right size, for most of a second: it's them.
-            let lone = people.indices.filter { people[$0].scale != nil && Self.rightSize(scale: people[$0].scale, fov: s.fov, known: s.headSize, least: 0.25) }
-            if lone.count == 1 {
-                // Steadily there, not a flicker now and then.
-                if s.loneSince == nil || now.timeIntervalSince(s.loneAt) > 0.4 { s.loneSince = now }
-                s.loneAt = now
-                if now.timeIntervalSince(s.loneSince!) > 0.7 { choice = .take(lone[0], sure: false) }
-            } else if lone.count > 1 { s.loneSince = nil }
+            let could = Self.couldBe(everyone, fov: s.fov, known: s.headSize)
+            if could.count == 1 {
+                if could[0].scale != nil, let one = people.firstIndex(where: { $0.eye == could[0].eye }) {
+                    // Steadily there, not a flicker now and then.
+                    if s.loneSince == nil || now.timeIntervalSince(s.loneAt) > 0.4 { s.loneSince = now }
+                    s.loneAt = now
+                    if now.timeIntervalSince(s.loneSince!) > 0.7 { choice = .take(one, sure: false) }
+                }
+            } else if could.count > 1 { s.loneSince = nil }
         }
         if case let .take(i, sure) = choice {
             var next = people[i]
@@ -882,8 +885,12 @@ final class AutoTracker: ObservableObject {
     /// that's on.
     private func search(_ s: inout Session, gone: Double) {
         if s.wentTo == nil {
+            // Only somewhere it has just been counts as where it last saw them. Not knowing where
+            // that is, it can't come back, so it doesn't turn away either.
+            if s.lastSeen.timeIntervalSince(s.lastGoodAt) > 2 { s.lastGood = nil }
+            s.searchFrom = Date()
             // Where they were heading in the picture when last seen, not the smoothed place.
-            s.wentTo = Self.wentWhere(eyeX: s.lastEye.map { Double($0.p.x) + s.imgVX * 0.4 } ?? 0.5, walking: s.walkW)
+            s.wentTo = s.lastGood == nil ? 0 : Self.wentWhere(eyeX: s.lastEye.map { Double($0.p.x) + s.imgVX * 0.4 } ?? 0.5, walking: s.walkW)
             s.turned = 0
             s.wentBack = false
             s.widenTo = config.trackZoom ? min(45, max(s.fov, s.fov * 2.5, 40)) : s.fov
@@ -891,7 +898,8 @@ final class AutoTracker: ObservableObject {
             s.stepPan = StepDrive(); s.stepTilt = StepDrive()
         }
         let dir = s.wentTo!, wide = s.widenTo!
-        let pan = Double(dir) * Self.searchSpeed(gone: gone, turned: s.turned, wide: wide)
+        let turned = Self.searched(measured: s.turned, log: s.sentLog, from: s.searchFrom, to: Date())
+        let pan = Double(dir) * Self.searchSpeed(gone: gone, turned: turned, wide: wide)
         // Asked every time: the setting can be switched off, or the volunteer can zoom, part way.
         let mayZoom = config.trackZoom && s.manualZoomAt == nil
         if !mayZoom, s.returningZoom { s.returningZoom = false; ptz.trackZoom(0, camera: s.camera) }
@@ -922,6 +930,14 @@ final class AutoTracker: ObservableObject {
         return abs(walking) > 0.5 ? (walking > 0 ? 1 : -1) : 0
     }
 
+    /// How far it has turned looking for them, in degrees: as measured, or worked out from the
+    /// speeds sent if that's further, so it still stops when the camera isn't saying where it is.
+    static func searched(measured: Double, log: [(at: Date, pan: Double, tilt: Double)], from: Date, to: Date) -> Double {
+        let time = to.timeIntervalSince(from)
+        guard time > 0 else { return abs(measured) }
+        return max(abs(measured), abs(sentSpeed(log, from: from, to: to).pan) / 100 * time)
+    }
+
     /// How fast to turn after them, in degrees a second (one of the P200's own speeds): to a
     /// third of the wide view first, then, still gone after 6 s, to most of a whole one.
     static func searchSpeed(gone: Double, turned: Double, wide: Double) -> Double {
@@ -935,6 +951,13 @@ final class AutoTracker: ObservableObject {
         guard let scale, let known, known > 0 else { return true }
         let r = scale * fov / known
         return r > least && r < 2.5
+    }
+
+    /// Everyone in the picture who might be them, for size. Someone whose size can't be told
+    /// (only an outline, say) might be, so with them there no one is alone. Something measured
+    /// and far too big or small isn't them, and is often a plant or a coat.
+    static func couldBe(_ people: [TrackedPerson], fov: Double, known: Double?) -> [TrackedPerson] {
+        people.filter { rightSize(scale: $0.scale, fov: fov, known: known, least: 0.25) }
     }
 
     private func hold(_ s: inout Session) {
@@ -1006,6 +1029,7 @@ final class AutoTracker: ObservableObject {
             if s.wentTo != nil, let from = s.lastGood { self.sessions[id]?.turned = Double(p.pan - from.pan) / VISCAUnits.birdDogP200().countsPerDegree }
             guard s.phase == .following, Date().timeIntervalSince(s.lastSeen) < 0.15 else { return }
             self.sessions[id]?.lastGood = p
+            self.sessions[id]?.lastGoodAt = Date()
         }
     }
 

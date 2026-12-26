@@ -155,6 +155,24 @@ final class BirdDogTests: XCTestCase {
         XCTAssertNotNil(why)
     }
 
+    /// An answer that's lost on the way must not leave the next exposure read taking the wrong one.
+    func testALostHeartbeatDoesNotUpsetExposure() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil }
+        XCTAssertNotNil(ptz.exposure[cam.id])
+        wait(1)
+        // The next heartbeat goes unanswered, and exposure is set and read back straight after.
+        fake.silent = true
+        let asked = fake.heard
+        wait(6) { fake.heard > asked }
+        XCTAssertGreaterThan(fake.heard, asked)
+        fake.silent = false
+        ptz.setExposure(PTZExposure(wb: "auto"), camera: cam.id)      // shown at once; the camera says tungsten
+        XCTAssertEqual(ptz.exposure[cam.id]?.value.wb, "auto")
+        wait(1.3) { ptz.exposure[cam.id]?.value.wb == "tungsten" }
+        XCTAssertEqual(ptz.exposure[cam.id]?.value.wb, "tungsten")
+    }
+
     /// Cameras get switched on after the app, and unplugged while it runs.
     func testACameraThatStartsLateAndLeavesIsNoticed() throws {
         let (fake, ptz, cam) = try start()
@@ -174,11 +192,13 @@ final class FakeBirdDog {
     private let udp: NWListener, tcp: NWListener
     private let queue = DispatchQueue(label: "fake.birddog")
     private let lock = NSLock()
-    private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false
+    private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false, _heard = 0
     private let format: String
     let port: UInt16, apiPort: UInt16
 
     var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
+    /// Packets that came in, answered or not.
+    var heard: Int { lock.lock(); defer { lock.unlock() }; return _heard }
     /// "/path body" of each POST.
     var posts: [String] { lock.lock(); defer { lock.unlock() }; return _posts }
     var silent: Bool {
@@ -210,6 +230,7 @@ final class FakeBirdDog {
     private func visca(_ c: NWConnection) {
         c.receiveMessage { [weak self] data, _, _, err in
             guard let self else { return }
+            self.lock.lock(); self._heard += 1; self.lock.unlock()
             if let d = data.map({ [UInt8]($0) }), d.count > 8, !self.silent {
                 if d[0] == 0x02 {
                     c.send(content: Data([0x02, 0x01, 0, 1, 0, 0, 0, 0, 0x01]), completion: .idempotent)
