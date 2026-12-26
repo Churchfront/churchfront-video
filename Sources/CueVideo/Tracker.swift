@@ -229,8 +229,10 @@ final class AutoTracker: ObservableObject {
         var returning = false, returningZoom = false
         /// How big their head really looks from here, in degrees: the same however it's zoomed.
         var headSize: Double?
-        /// Whether the angle of view has been read yet: until then `fov` is only a guess.
-        var fovKnown = false
+        /// When a BirdDog last said its angle of view: until it has, and once it stops, `fov` is
+        /// only a guess.
+        var fovAt = Date.distantPast
+        var fovKnown: Bool { Date().timeIntervalSince(fovAt) < 2 }
         /// Where their eyes were in their outline when both were last seen, and when.
         var inOutline: (eye: CGPoint, rect: CGRect, at: Date)?
         /// Looking for them: which way they went (-1 left, 1 right, 0 not clear), and how far
@@ -601,7 +603,7 @@ final class AutoTracker: ObservableObject {
             if let n = next.scale { s.scale = s.scale.map { $0 + (n - $0) * 0.08 } ?? n }
             if let z = next.size { s.seen = z }
             // Until it's said how far it's zoomed in, there's no telling how far a move would go.
-            if !few || s.fovKnown { steer(&s, next) }
+            if !few || s.fovKnown { steer(&s, next) } else { hold(&s) }
         } else {
             // A camera whose slowest tilt crosses a tight shot in a second or two can't be left
             // running on old news as long as one that glides.
@@ -1032,7 +1034,7 @@ final class AutoTracker: ObservableObject {
         ptz.readPosition(camera: id) { [weak self] p in
             guard let self, let p, p.zoom > 50, self.sessions[id] != nil else { return }
             self.sessions[id]?.fov = Double(p.zoom) / 100
-            self.sessions[id]?.fovKnown = true
+            self.sessions[id]?.fovAt = Date()
         }
         ptz.readShotPosition(camera: id) { [weak self] p in
             guard let self, let p, let s = self.sessions[id] else { return }

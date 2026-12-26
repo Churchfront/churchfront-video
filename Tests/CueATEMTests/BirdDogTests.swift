@@ -236,6 +236,38 @@ final class BirdDogTests: XCTestCase {
         XCTAssertTrue(fake.commands.contains(stop), "left moving")
     }
 
+    /// Zooming meanwhile says nothing about the pan, which still has to stop.
+    func testAFailedPresetStopsThePanEvenAfterAZoom() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        fake.refusing = true
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        ptz.recall(3, camera: cam.id)
+        ptz.zoom(1, camera: cam.id)
+        wait(3) { fake.commands.contains(self.stop) }
+        XCTAssertTrue(fake.commands.contains(stop), "left moving")
+        XCTAssertFalse(fake.commands.contains([0x81, 0x01, 0x04, 0x07, 0x00, 0xFF]), "stopped a zoom that came later")
+    }
+
+    /// A move to a place is sent again if it's lost; if it never gets there, the camera stops.
+    func testALostMoveIsSentAgainOrStopped() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        let go: [UInt8] = [0x81, 0x01, 0x06, 0x02, 4, 3, 0, 1, 2, 6, 0, 0, 0, 5, 0xFF]
+        ptz.drive(x: 1, y: 0, camera: cam.id)
+        wait(0.2)
+        fake.lose(go, times: 2)
+        ptz.trackGo(to: PTZPosition(pan: 294, tilt: 5, zoom: 0), zoom: false, camera: cam.id)
+        wait(2) { fake.commands.contains(go) }
+        XCTAssertTrue(fake.commands.contains(go))
+        wait(0.5)
+        XCTAssertFalse(fake.commands.contains(stop))
+        fake.lose(go, times: 100)
+        ptz.trackGo(to: PTZPosition(pan: 294, tilt: 5, zoom: 0), zoom: false, camera: cam.id)
+        wait(6) { fake.commands.contains(self.stop) }
+        XCTAssertTrue(fake.commands.contains(stop), "left moving")
+    }
+
     /// Saving an exposure waits for the camera's answers, and says so if they never come.
     func testSavingAnExposureWaitsForIt() throws {
         let (fake, ptz, cam) = try start()

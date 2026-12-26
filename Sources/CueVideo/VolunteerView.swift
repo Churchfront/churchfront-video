@@ -587,7 +587,7 @@ struct ExposureControls: View {
             && !(list.isEmpty && ptz.exposure[$0.id]?.value.wb == "kelvin") }
         return HStack(spacing: 4) {
             Text("White").font(.sans(11, .semibold)).foregroundStyle(T.inkSubtle).frame(width: 46, alignment: .leading)
-            stepButton("snowflake", "Cooler (bluer)") { step(false) }
+            stepButton("snowflake", "Cooler (bluer)") { step(false) }.disabled(list.isEmpty).opacity(list.isEmpty ? 0.4 : 1)
             Menu {
                 Button("Auto") { ptz.setExposure(PTZExposure(wb: "auto"), camera: camera.id) }
                 Button("Daylight") { ptz.setExposure(PTZExposure(wb: "daylight"), camera: camera.id) }
@@ -614,7 +614,7 @@ struct ExposureControls: View {
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
             .help("White balance. Pick auto, daylight, tungsten, a color temperature, or match another camera.")
-            stepButton("flame", "Warmer (more orange)") { step(true) }
+            stepButton("flame", "Warmer (more orange)") { step(true) }.disabled(list.isEmpty).opacity(list.isEmpty ? 0.4 : 1)
         }
         .disabled(list.isEmpty && e.value.wb == nil)
     }

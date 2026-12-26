@@ -153,7 +153,8 @@ final class AppearanceTests: XCTestCase {
     }
 
     func testNoPeopleInAnEmptyPicture() {
-        XCTAssertTrue((AutoTracker.detect(picture()) ?? []).isEmpty)
+        // Nil where Vision can't run at all, as on some virtual machines: nothing to check there.
+        if let people = AutoTracker.detect(picture()) { XCTAssertTrue(people.isEmpty) }
         XCTAssertNotNil(StageScan.thumb(picture(), CGRect(x: 0.2, y: 0.2, width: 0.2, height: 0.5)))
     }
 }

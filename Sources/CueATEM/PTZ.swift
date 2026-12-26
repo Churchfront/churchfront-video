@@ -526,7 +526,9 @@ final class VISCALink: PTZLink {
     /// and a lost stop leaves the camera moving, so it's sent again (see `confirm`).
     private var latest: [Cmd: (bytes: [UInt8], seq: UInt32, tries: Int, limit: Int)] = [:]
     /// Counts what it's been told to do, so something that waits can tell when it's out of date.
-    private var moves = 0
+    private var driveMoves = 0, zoomMoves = 0
+    /// BirdDog: whether it has ever acknowledged a command.
+    private var acknowledges = false
     /// BirdDog: whether replies carry the number of what they answer, and how many in a row
     /// since have carried one that isn't waiting.
     private var numbered = false, strays = 0
@@ -553,7 +555,7 @@ final class VISCALink: PTZLink {
     private var pending: [(kind: Inq, at: Date, seq: UInt32, read: Int)] = []
     /// BirdDog: which exposure answers are in, and which read they belong to.
     private var got: Set<Inq> = [], exposureRead = 0
-    private var exposureWaiters: [(Bool) -> Void] = []
+    private var exposureWaiters: [(id: Int, done: (Bool) -> Void)] = [], exposureAsk = 0
     /// BirdDog: whether its web API has said its model and frame rate yet.
     private var modelKnown = false, formatKnown = false
     private var units: VISCAUnits
@@ -666,7 +668,10 @@ final class VISCALink: PTZLink {
                 guard let self, let f, !self.formatKnown else { return }
                 self.formatKnown = true
                 let fifty = BirdDogAPI.isFiftyHz(f)
-                guard fifty != (self.units.shutter[6] == 50) else { return }
+                guard fifty != (self.units.shutter[6] == 50) else {
+                    if self.got == Inq.exposure { self.exposureDone(true) }
+                    return
+                }
                 self.units = .birdDogP200(fiftyHz: fifty)
                 self.readExposure()
             }
@@ -743,14 +748,31 @@ final class VISCALink: PTZLink {
     /// (12 while it says it's busy), unless something newer has taken its place.
     private func confirm(_ cmd: Cmd, _ n: UInt32) {
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, let l = self.latest[cmd], l.seq == n, l.tries < l.limit else { return }
+            guard let self, let l = self.latest[cmd], l.seq == n else { return }
+            guard l.tries < l.limit else { self.gaveUp(cmd, l.bytes); return }
             guard !self.inFlight.contains(cmd) else { self.confirm(cmd, n); return }
             self.transmit(l.bytes, cmd, queued: Date(), dropped: 0, tries: l.tries + 1, limit: l.limit)
         }
     }
 
-    /// A BirdDog is about to be sent somewhere: a stop still waiting, or waiting to be sent
-    /// again, mustn't cut that short.
+    /// A move to a place never got there, or was turned down. It took the place of whatever the
+    /// camera was doing before, which may still be going on: stop it. (Not for a camera that
+    /// never acknowledges anything, where that says nothing about the move.)
+    private func gaveUp(_ cmd: Cmd, _ bytes: [UInt8]) {
+        latest[cmd] = nil
+        guard acknowledges, bytes.count > 3 else { return }
+        if cmd == .drive, bytes[2] == 0x06, bytes[3] != 0x01 { drive(pan: 0, tilt: 0) }
+        if cmd == .zoom, bytes[3] == 0x47 { zoom(0) }
+    }
+
+    /// Stops whichever of pan and tilt, and zoom, nothing has been said about since.
+    private func standDown(drive d: Int, zoom z: Int) {
+        if driveMoves == d { drive(pan: 0, tilt: 0) }
+        if zoomMoves == z { zoom(0) }
+    }
+
+    /// A BirdDog is about to be sent to a preset by HTTP: a stop still waiting, or waiting to
+    /// be sent again, mustn't cut that short.
     private func takeOver(zoom: Bool) {
         guard camera.proto == .birdDog else { return }
         lastDrive = nil; latest[.drive] = nil; waiting[.drive] = nil
@@ -803,7 +825,7 @@ final class VISCALink: PTZLink {
     }
 
     func drive(pan: Double, tilt: Double) {
-        moves &+= 1
+        driveMoves &+= 1
         let ps = pan == 0 ? 1 : max(units.panSpeedMin, min(units.panSpeedMax, Int((pan * pan * Double(units.panSpeedMax)).rounded())))
         let ts = tilt == 0 ? 1 : max(1, min(units.tiltSpeedMax, Int((tilt * tilt * Double(units.tiltSpeedMax)).rounded())))
         let p: UInt8 = pan == 0 ? 0x03 : (pan < 0 ? 0x01 : 0x02)
@@ -812,7 +834,7 @@ final class VISCALink: PTZLink {
     }
 
     func driveRaw(pan: Int, tilt: Int) {
-        moves &+= 1
+        driveMoves &+= 1
         if camera.proto == .birdDog {
             let p = DriveSteps.birdDogP200.step(pan: Double(pan) / 100), t = DriveSteps.birdDogP200.step(tilt: Double(tilt) / 100)
             command([0x81, 0x01, 0x06, 0x01, UInt8(max(1, abs(p))), UInt8(max(1, abs(t))),
@@ -824,7 +846,7 @@ final class VISCALink: PTZLink {
     }
 
     func zoom(_ v: Double) {
-        moves &+= 1
+        zoomMoves &+= 1
         let p = UInt8(min(7, max(0, Int((abs(v) * 7).rounded()))))
         if v == 0 { command([0x81, 0x01, 0x04, 0x07, 0x00, 0xFF], .zoom) }
         else { command([0x81, 0x01, 0x04, 0x07, (v > 0 ? 0x20 : 0x30) | p, 0xFF], .zoom) }
@@ -832,21 +854,25 @@ final class VISCALink: PTZLink {
 
     func autoFocus(_ on: Bool) { send([0x81, 0x01, 0x04, 0x38, on ? 0x02 : 0x03, 0xFF]) }
     func focusOnce() { send([0x81, 0x01, 0x04, 0x18, 0x01, 0xFF]) }
-    func home() { moves &+= 1; takeOver(zoom: false); send([0x81, 0x01, 0x06, 0x04, 0xFF]) }
+    func home() { driveMoves &+= 1; move([0x81, 0x01, 0x06, 0x04, 0xFF], .drive) }
+
+    /// A move to a place. On a BirdDog it takes the drive's (or zoom's) slot, so it replaces a
+    /// stop that hasn't got there yet, and is itself sent again until it has.
+    private func move(_ visca: [UInt8], _ cmd: Cmd) { command(visca, camera.proto == .birdDog ? cmd : .other) }
+
     func recall(_ n: Int) {
-        moves &+= 1
+        driveMoves &+= 1; zoomMoves &+= 1
         if let api {
             // A preset goes by HTTP, which can fail while VISCA works. So any stop on its way
             // gets there first, and if the preset doesn't happen the camera is left standing.
-            let asked = moves
+            let d = driveMoves, z = zoomMoves
             settled { [weak self] in
-                guard let self, self.moves == asked else { return }
-                self.takeOver(zoom: true)
+                guard let self else { return }
+                guard self.driveMoves == d else { self.standDown(drive: d, zoom: z); return }
+                self.takeOver(zoom: self.zoomMoves == z)
                 api.recall(n) { [weak self] worked in
                     self?.queue.async {
-                        guard let self, !worked, self.moves == asked else { return }
-                        self.drive(pan: 0, tilt: 0)
-                        self.zoom(0)
+                        if !worked { self?.standDown(drive: d, zoom: z) }
                     }
                 }
             }
@@ -937,6 +963,7 @@ final class VISCALink: PTZLink {
                 guard !unacked.isEmpty, mine.at != nil || !mine.sure else { continue }
                 let c = unacked.remove(at: mine.at ?? 0)
                 sockets[socket] = c.cmd
+                acknowledges = true
                 if latest[c.cmd]?.seq == c.seq { latest[c.cmd] = nil }
                 if c.cmd == .drive { onDriveTiming?(DriveTiming(queued: c.queued, sent: c.sent, ack: Date(), dropped: c.dropped)) }
                 continue
@@ -951,11 +978,11 @@ final class VISCALink: PTZLink {
                 if camera.proto == .birdDog, mine.at != nil || code == 0x03 {
                     guard !unacked.isEmpty else { continue }
                     let c = unacked.remove(at: mine.at ?? 0)
-                    guard latest[c.cmd]?.seq == c.seq else { continue }
+                    guard let l = latest[c.cmd], l.seq == c.seq else { continue }
                     // `confirm` sends it again: for longer if the camera was only busy, and not
                     // at all if it doesn't know the command.
                     if code == 0x03 { latest[c.cmd]?.limit = 40 }
-                    else if code == 0x01 || code == 0x02 { latest[c.cmd] = nil }
+                    else if code == 0x01 || code == 0x02 { gaveUp(c.cmd, l.bytes) }
                     continue
                 }
                 if code == 0x03 || (code == 0x02 && unackedIsOlderThanInquiry) {
@@ -1039,13 +1066,14 @@ final class VISCALink: PTZLink {
         reading.irisList = units.iris.values.sorted()
         lastExposure = reading
         onExposure?(reading)
-        exposureDone(true)
+        // A BirdDog's shutter speeds depend on its frame rate, so it isn't sure until that's known.
+        if camera.proto != .birdDog || formatKnown { exposureDone(true) }
     }
 
     private func exposureDone(_ worked: Bool) {
         let w = exposureWaiters
         exposureWaiters = []
-        for f in w { f(worked) }
+        for f in w { f.done(worked) }
     }
 
     private var unackedIsOlderThanInquiry: Bool {
@@ -1064,8 +1092,15 @@ final class VISCALink: PTZLink {
             return
         }
         guard online else { done(false); return }
-        exposureWaiters.append(done)
+        exposureAsk &+= 1
+        let id = exposureAsk
+        exposureWaiters.append((id, done))
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, let i = self.exposureWaiters.firstIndex(where: { $0.id == id }) else { return }
+            self.exposureWaiters.remove(at: i).done(false)
+        }
         readExposure()
+        askAbout()
     }
 
     private func readExposure(tries: Int) {
@@ -1128,10 +1163,9 @@ final class VISCALink: PTZLink {
 
     private func go(_ p: PTZPosition, pan: UInt8, tilt: UInt8, zoom: Bool = true) {
         func nibbles(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (12 - 4 * $0)) & 0x0F) } }
-        moves &+= 1
-        takeOver(zoom: zoom)
-        send([0x81, 0x01, 0x06, 0x02, pan, tilt] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF])
-        if zoom { send([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF]) }
+        driveMoves &+= 1
+        move([0x81, 0x01, 0x06, 0x02, pan, tilt] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF], .drive)
+        if zoom { zoomMoves &+= 1; move([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF], .zoom) }
     }
     /// Clears a preset slot on the camera. The camera can't say whether the slot held anything.
     func deletePreset(_ n: Int, _ done: @escaping (String?) -> Void) {
