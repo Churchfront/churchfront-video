@@ -57,7 +57,7 @@ enum SetupPage: String, CaseIterable, Identifiable {
         case .switcher: return nil
         case .sources: return "Keys 1 to 9 and 0 pick the tiles in this order. Leave the name blank to use the camera's name or the switcher's. Until any are added, the row shows every camera. For graphics or lyrics, choose the NDI source showing the same picture (in Churchfront Screens, add an NDI output to that screen) so the tile and the Next and Live monitors show it."
         case .keys: return "Upstream keys cut on and off; DSKs fade at their own rate. Choose an NDI preview with alpha (in Churchfront Screens, send the lower thirds screen to NDI with alpha) to see the key laid over the Next and Live pictures."
-        case .cameras: return "Canon (HTTP) works with no camera settings, reports where the camera points, and shows the presets saved on the camera. Most other cameras speak VISCA over IP (UDP 52381); PTZOptics also takes VISCA over TCP (5678). Set the switcher input each camera is plugged into, so putting it on Next lets the operator move it. For the picture, RTSP works with PTZOptics, OBSBOT and most IP cameras with no license: the tiles use the small sub stream and the Next and Live monitors the full-size main stream."
+        case .cameras: return "Canon (HTTP) works with no camera settings, reports where the camera points, and shows the presets saved on the camera. For BirdDog P200s choose BirdDog, and NDI for the picture. Most other cameras speak VISCA over IP (UDP 52381); PTZOptics also takes VISCA over TCP (5678). Set the switcher input each camera is plugged into, so putting it on Next lets the operator move it. For the picture, RTSP works with PTZOptics, OBSBOT and most IP cameras with no license: the tiles use the small sub stream and the Next and Live monitors the full-size main stream."
         case .tracking: return "Track (under the joystick) makes a Canon camera follow a person, using its preview picture. It frames them as a shoulders-up, waist-up or full-length follow shot: eyes near the upper third, headroom to suit the shot, lead room on the side they face or walk toward, and gentle eased moves. Zooming by hand keeps tracking and holds the new size. Moving the joystick, a shot or a preset hands the camera back."
         case .assistant: return "Connecting adds Churchfront Video to the Claude desktop app on this Mac. Claude can then find your switcher and cameras on the network, set them up with you, and run the switcher when you ask. It checks with you before changing anything live. Claude for Mac is free from claude.ai/download."
         case .file: return "The file is plain JSON. You, the system owner or Claude can edit it directly; Churchfront Video picks up changes within a second. A copy of the last setup that loaded cleanly is kept beside it."
@@ -373,7 +373,11 @@ struct CameraRow: View {
             TextField("IP address", text: $camera.host).textFieldStyle(CueFieldStyle()).frame(width: 140)
             MenuField(text: camera.proto.label, width: 170) {
                 ForEach(VISCAProtocol.allCases) { p in
-                    Button(p.label) { camera.proto = p; camera.port = p.defaultPort }
+                    Button(p.label) {
+                        camera.proto = p; camera.port = p.defaultPort
+                        // BirdDogs send their picture over NDI, so go straight to choosing the source.
+                        if p == .birdDog, camera.video == nil || camera.video == .canon { camera.video = .ndi }
+                    }
                 }
             }
             TextField("Port", value: $camera.port, format: .number.grouping(.never)).textFieldStyle(CueFieldStyle()).frame(width: 64)
@@ -382,7 +386,9 @@ struct CameraRow: View {
                 ForEach(atem.state.busSources.filter(\.isExternal)) { s in Button(s.long) { camera.atemInput = s.id } }
             }
             .help("The switcher input this camera is plugged into")
-            if camera.proto != .canonXC {
+            if camera.proto == .birdDog {
+                Text("Presets 1 to 64").font(.sans(11)).foregroundStyle(T.inkSubtle).frame(width: 130, alignment: .leading)
+            } else if camera.proto != .canonXC {
                 MenuField(text: "Count from \(camera.firstPreset)", width: 130) {
                     Button("Count from 0") { camera.firstPreset = 0 }
                     Button("Count from 1") { camera.firstPreset = 1 }

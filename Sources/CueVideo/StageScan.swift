@@ -178,7 +178,9 @@ final class StageScan: ObservableObject {
             var picture: CGImage?
             if blocked(c) == nil, let img = await CanonState.still(c) {
                 picture = img
-                seen = await Task.detached(priority: .userInitiated) { AutoTracker.detect(img) }.value
+                let found = await Task.detached(priority: .userInitiated) { AutoTracker.detect(img) }.value
+                if found == nil { notes.append("\(c.name): its picture couldn't be searched for people.") }
+                seen = (found ?? []).filter { !$0.faceOnly }
             } else {
                 notes.append("\(c.name): no picture came in, so no one was found on it.")
             }

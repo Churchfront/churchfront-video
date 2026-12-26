@@ -203,7 +203,9 @@ private struct TrackedPicture<Picture: View>: View {
             ZStack {
                 Color.black
                 picture()
-                if let s = tracker.sessions[camera.id], let t = s.target?.box {
+                // The box is where they are, so not once they've been gone a moment: it isn't
+                // the area being searched, which is the whole picture.
+                if let s = tracker.sessions[camera.id], let t = s.target?.box, s.phase == .following || Date().timeIntervalSince(s.lastSeen) < 1 {
                     let r = CGRect(x: box.minX + t.minX * box.width, y: box.minY + t.minY * box.height,
                                    width: t.width * box.width, height: t.height * box.height)
                     let color = s.phase == .following ? T.accent : T.warning

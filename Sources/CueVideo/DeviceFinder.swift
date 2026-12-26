@@ -1,13 +1,15 @@
 import Foundation
 import Darwin
+import CueATEM
 
 /// Finds the switcher and cameras on this Mac's network, so a church's assistant (or a
-/// person in Setup) never has to look up an IP address. Three passes, run together:
+/// person in Setup) never has to look up an IP address. Four passes, run together:
 ///
 /// - ATEM switchers: the ATEM hello packet (UDP 9910) to every address on each local /24.
 ///   Every ATEM answers it, whatever its firmware, with no Bonjour needed.
 /// - Canon PTZ cameras: Canon's HTTP control page (/-wvhttp-01-/info.cgi) on the same addresses.
-/// - Everything that announces itself: Bonjour for NDI sources (PTZOptics, BirdDog and most
+/// - BirdDog cameras: their web API (/about on port 8080) on the same addresses.
+/// - Everything that announces itself: Bonjour for NDI sources (PTZOptics and most
 ///   NDI cameras), Blackmagic devices and web pages, with each one's address.
 ///
 /// Nothing is changed: the result is a list for update_config.
@@ -25,6 +27,17 @@ enum DeviceFinder {
         DispatchQueue.global().async { probeATEM(nets, wait: seconds).forEach(add); group.leave() }
 
         let session = URLSession(configuration: { let c = URLSessionConfiguration.ephemeral; c.timeoutIntervalForRequest = seconds - 0.5; return c }())
+        // All sorts of things answer on 8080, so nothing big or endless is waited for.
+        let small = SmallFetch(timeout: seconds - 0.5)
+        for host in nets.flatMap(hosts(in:)) {
+            guard let url = URL(string: "http://\(host):8080/about") else { continue }
+            group.enter()
+            small.get(url) { data in
+                if let data, let f = birdDog(data, host: host) { add(f) }
+                group.leave()
+            }
+        }
+        small.finish()
         for host in nets.flatMap(hosts(in:)) {
             guard let url = URL(string: "http://\(host)/-wvhttp-01-/info.cgi") else { continue }
             group.enter()
@@ -44,7 +57,7 @@ enum DeviceFinder {
         }
 
         group.notify(queue: .main) {
-            let order = ["ATEM", "Canon", "NDI", "Blackmagic", "Web"]
+            let order = ["ATEM", "Canon", "BirdDog", "NDI", "Blackmagic", "Web"]
             let list = found.sorted { a, b in
                 let ia = order.firstIndex { a.kind.hasPrefix($0) } ?? 9, ib = order.firstIndex { b.kind.hasPrefix($0) } ?? 9
                 return ia != ib ? ia < ib : a.host.compare(b.host, options: .numeric) == .orderedAscending
@@ -77,6 +90,15 @@ enum DeviceFinder {
     }
 
     private static func hosts(in net: String) -> [String] { (1...254).map { "\(net).\($0)" } }
+
+    /// What a BirdDog's /about says it is, or nil if it isn't a BirdDog.
+    static func birdDog(_ about: Data, host: String) -> Found? {
+        guard about.count <= 65_536, let d = (try? JSONSerialization.jsonObject(with: about)) as? [String: Any],
+              let hw = d["HardwareVersion"] as? String, hw.contains("BirdDog") else { return nil }
+        let kind = hw.contains("P200") ? "BirdDog PTZ camera (proto birdDog, video ndi)"
+                                       : "BirdDog device, \(hw) (if it's a PTZ camera, try proto sonyUDP)"
+        return Found(kind: kind, name: d["HostName"] as? String ?? hw, host: host)
+    }
 
     private static func canonName(_ text: String) -> String? {
         for key in ["c.1.name.utf8=", "s.hardware=", "s.product="] {

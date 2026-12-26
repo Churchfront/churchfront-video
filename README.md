@@ -6,7 +6,8 @@ Churchfront Lights, Churchfront Tracks). Native macOS 14+, SwiftUI.
 
 - `Sources/CueATEM`: the shared engine. `ATEM.swift` speaks the ATEM network
   protocol (UDP 9910) with two-way state; `PTZ.swift` drives Canon cameras over
-  Canon's HTTP control and VISCA cameras (VISCA over IP UDP 52381, or VISCA over
+  Canon's HTTP control, BirdDog P200s (VISCA over IP plus BirdDog's web API on 8080)
+  and VISCA cameras (VISCA over IP UDP 52381, or VISCA over
   TCP 5678); `CameraLogin.swift` keeps the cameras' admin login in the Keychain.
   Meant to be used by Churchfront Screens (slide actions) and Churchfront Cues too.
 - `Sources/NDIBridge`: copied from Churchfront Screens; loads the NDI runtime at run time.
@@ -108,6 +109,8 @@ Each camera's picture can come over RTSP (Setup, Cameras, Picture), which works 
 - Slow zooms that hold the shot size as the person comes nearer or moves away.
 
 The Close / Waist / Full buttons under Track reframe the shot. Zooming by hand keeps tracking going and holds the new size. Moving the joystick, recalling a shot or preset, or clicking the badge on a monitor stops tracking. The person being followed is outlined on every picture of that camera, and tracking carries on when the camera goes Live.
+
+**BirdDog P200:** choose BirdDog in Setup, Cameras, with NDI for the picture. The P200 turns at only a few speeds, and its slowest is a brisk move on a tight shot, so tracking picks from the speeds measured on one (`DriveSteps`) and leaves small sways alone. If the person goes out of the picture, the camera turns the way they went and, with zoom-to-hold-size on, widens out to look for them, then goes back to where it last saw them. This can be seen if the camera is Live. After that, one person alone in the picture and about the right size is taken to be them, so stop tracking when someone leaves the stage for good.
 
 The preview runs slightly behind real time, so tracking suits someone walking the stage, not running. Follow speed (0.5 to 2), tilt on/off and zoom-to-hold-size are in Setup and the config file (`trackSpeed`, `trackTilt`, `trackZoom`). The framing numbers live in `ShotSize` in `Tracker.swift`. Claude can use `start_tracking`, `set_tracking_shot` and `stop_tracking`.
 
