@@ -227,6 +227,8 @@ final class AutoTracker: ObservableObject {
         /// sent last, so it has to be stopped on purpose. Its zoom is separate, because a
         /// manual zoom takes over from that and not from the pan and tilt.
         var returning = false, returningZoom = false
+        /// Whether that move may tilt, and the tilt when last read (in the camera's own counts).
+        var returningTilt = false, tiltNow: Int?
         /// How big their head really looks from here, in degrees: the same however it's zoomed.
         var headSize: Double?
         /// When a BirdDog last said its angle of view: until it has, and once it stops, `fov` is
@@ -480,7 +482,9 @@ final class AutoTracker: ObservableObject {
         // A face with no body to it only counts when there's no one else to follow. On a P200,
         // that's no one it could be: a plant that passes for a tiny body mustn't hide the face.
         let known = steps(id) == nil ? nil : s.headSize
-        let bodies = people.filter { !$0.faceOnly && Self.rightSize(scale: $0.scale, fov: s.fov, known: known, least: 0.25) }
+        // Someone gone a while may be much further off by now.
+        let least = now.timeIntervalSince(s.lastSeen) > 2 ? 0.25 : 0.4
+        let bodies = people.filter { !$0.faceOnly && Self.rightSize(scale: $0.scale, fov: s.fov, known: known, least: least) }
         let people = bodies.isEmpty ? people : bodies
         s.people = people
         s.lastFrame = now
@@ -527,8 +531,7 @@ final class AutoTracker: ObservableObject {
                                             appearance: s.gallery.isEmpty ? nil : p.appearance?.distance(to: s.gallery))
             if few {
                 // A plant or a coat can pass for a tiny person: never them if the size is far out.
-                // (Gone a while, they may be much further off by now.)
-                if !Self.rightSize(scale: p.scale, fov: s.fov, known: s.headSize, least: gone > 2 ? 0.25 : 0.4) { c.position = .infinity }
+                if !Self.rightSize(scale: p.scale, fov: s.fov, known: s.headSize, least: least) { c.position = .infinity }
                 // Nothing to judge the size by: only right where they just were.
                 else if p.scale == nil, !p.outline, s.headSize != nil, gone > 0.7 || dist(p.eye, last.eye) > 0.15 { c.position = .infinity }
                 // Out of sight a while, and the camera has moved: anywhere in the picture will
@@ -545,7 +548,7 @@ final class AutoTracker: ObservableObject {
         if few, gone > 0.7, choice == .wait {
             // Across the room, or in other light, they don't look like they did close up. Just
             // one person there, the right size, for most of a second: it's them.
-            let could = Self.couldBe(everyone, fov: s.fov, known: s.headSize)
+            let could = Self.couldBe(everyone, fov: s.fov, known: s.headSize, least: least)
             if could.count == 1 {
                 if could[0].scale != nil || s.headSize == nil, let one = people.firstIndex(where: { $0.eye == could[0].eye }) {
                     // Steadily there, not a flicker now and then.
@@ -895,6 +898,13 @@ final class AutoTracker: ObservableObject {
     /// out as it looks: the zoom hold brings the shot back in once they're found, so only when
     /// that's on.
     private func search(_ s: inout Session, gone: Double) {
+        // Not without knowing where it's pointing. And with tilt switched off on the way back,
+        // it stops, and goes back without.
+        if !s.fovKnown || (s.returning && s.returningTilt && !config.trackTilt) {
+            if s.returning { s.wentBack = false }
+            hold(&s)
+            if !s.fovKnown { return }
+        }
         if s.wentTo == nil {
             // Only somewhere it has just been counts as where it last saw them. Not knowing where
             // that is, it can't come back, so it doesn't turn away either.
@@ -918,10 +928,12 @@ final class AutoTracker: ObservableObject {
         let zoom = Self.searchZoom(gone: gone, dir: dir, fov: s.fov, wide: wide,
                                    allowed: mayZoom && s.fovKnown && s.holdScale != nil)   // with no size to go back to, it would stay wide
         send(&s, pan * 100, 0, zoom)
-        if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let p = s.lastGood {
+        if !s.wentBack, gone > (dir == 0 ? 1.5 : 10.5), let good = s.lastGood {
             // Back where they were (still wide, if it widened, or as the volunteer zoomed it).
             s.wentBack = true
             s.returning = true
+            s.returningTilt = config.trackTilt
+            let p = PTZPosition(pan: good.pan, tilt: config.trackTilt ? good.tilt : s.tiltNow ?? good.tilt, zoom: good.zoom)
             s.returningZoom = dir == 0 && mayZoom
             ptz.trackGo(to: p, zoom: s.returningZoom, camera: s.camera)
         }
@@ -968,8 +980,8 @@ final class AutoTracker: ObservableObject {
     /// Everyone in the picture who might be them, for size. Someone whose size can't be told
     /// (only an outline, say) might be, so with them there no one is alone. Something measured
     /// and far too big or small isn't them, and is often a plant or a coat.
-    static func couldBe(_ people: [TrackedPerson], fov: Double, known: Double?) -> [TrackedPerson] {
-        people.filter { rightSize(scale: $0.scale, fov: fov, known: known, least: 0.25) }
+    static func couldBe(_ people: [TrackedPerson], fov: Double, known: Double?, least: Double) -> [TrackedPerson] {
+        people.filter { rightSize(scale: $0.scale, fov: fov, known: known, least: least) }
     }
 
     private func hold(_ s: inout Session) {
@@ -1038,6 +1050,7 @@ final class AutoTracker: ObservableObject {
         }
         ptz.readShotPosition(camera: id) { [weak self] p in
             guard let self, let p, let s = self.sessions[id] else { return }
+            self.sessions[id]?.tiltNow = p.tilt
             if s.wentTo != nil, let from = s.lastGood { self.sessions[id]?.turned = Double(p.pan - from.pan) / VISCAUnits.birdDogP200().countsPerDegree }
             guard s.phase == .following, Date().timeIntervalSince(s.lastSeen) < 0.15 else { return }
             self.sessions[id]?.lastGood = p

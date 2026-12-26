@@ -142,9 +142,9 @@ final class StepDriveTests: XCTestCase {
             TrackedPerson(box: .zero, core: .zero, eye: .zero, scale: scale, outline: scale == nil)
         }
         let known = 0.12 * 35
-        XCTAssertEqual(AutoTracker.couldBe([person(0.12)], fov: 35, known: known).count, 1)
-        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(nil)], fov: 35, known: known).count, 2)
-        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(0.01)], fov: 35, known: known).count, 1)   // a plant
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12)], fov: 35, known: known, least: 0.4).count, 1)
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(nil)], fov: 35, known: known, least: 0.4).count, 2)
+        XCTAssertEqual(AutoTracker.couldBe([person(0.12), person(0.01)], fov: 35, known: known, least: 0.4).count, 1)   // a plant
     }
 
     /// It widens out to look for them, unless the volunteer has zoomed or

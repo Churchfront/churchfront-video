@@ -534,6 +534,14 @@ final class VISCALink: PTZLink {
     private var numbered = false, strays = 0
     /// What each of the camera's command sockets is running, from its acknowledgement until it completes.
     private var sockets: [UInt8: Cmd] = [:]
+    /// BirdDog: the same, for its drives and zooms, in full: one can still fail once acknowledged.
+    private var running: [UInt8: (cmd: Cmd, bytes: [UInt8], seq: UInt32, tries: Int, limit: Int)] = [:]
+    /// BirdDog: the number of the newest drive and zoom sent, until a preset takes over.
+    private var newest: [Cmd: UInt32] = [:]
+    /// BirdDog: the connection has gone and the next one isn't up, so nothing sent will arrive.
+    private var down = false
+    /// BirdDog: a change of shutter speed waiting for the frame rate, which says what speeds it has.
+    private var held: PTZExposure?, heldAsk = 0
     private var zoomWaiters: [(Int?) -> Void] = []
     /// For comparison tests only: CUEVIDEO_VISCA_NAGLE=1 leaves TCP's Nagle delay on, as before.
     private let nagle = ProcessInfo.processInfo.environment["CUEVIDEO_VISCA_NAGLE"] == "1"
@@ -575,8 +583,14 @@ final class VISCALink: PTZLink {
     }
 
     func start() {
-        rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll(); waiting.removeAll()
-        latest.removeAll(); numbered = false; strays = 0
+        rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll()
+        // A stop that hasn't arrived still has to. Nor has a move to a place, which took over from
+        // whatever the camera was doing: by now, just stop.
+        let owed = [Cmd.drive, .zoom].filter { cmd in
+            (waiting[cmd]?.bytes ?? latest[cmd]?.bytes).map { Self.isStop($0) || Self.isPlace($0) } ?? false
+        }
+        waiting.removeAll(); latest.removeAll(); running.removeAll(); newest.removeAll()
+        numbered = false; strays = 0; down = false
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
         if camera.proto.isUDP {
@@ -604,6 +618,7 @@ final class VISCALink: PTZLink {
                 if self.camera.proto == .rawTCP { self.online = true; self.readExposure() }
             case .failed, .waiting:
                 self.online = false
+                self.down = true
                 c.cancel()
                 self.queue.asyncAfter(deadline: .now() + 3) { [weak self] in
                     guard let self, c === self.conn else { return }
@@ -624,6 +639,8 @@ final class VISCALink: PTZLink {
             seq = 0
             c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
             checkAnswering(c)
+            if owed.contains(.drive) { drive(pan: 0, tilt: 0) }
+            if owed.contains(.zoom) { zoom(0) }
         }
     }
 
@@ -667,6 +684,7 @@ final class VISCALink: PTZLink {
             self?.queue.async {
                 guard let self, let f, !self.formatKnown else { return }
                 self.formatKnown = true
+                defer { if let h = self.held { self.held = nil; self.setExposure(h) } }
                 let fifty = BirdDogAPI.isFiftyHz(f)
                 guard fifty != (self.units.shutter[6] == 50) else {
                     if self.got == Inq.exposure { self.exposureDone(true) }
@@ -708,6 +726,7 @@ final class VISCALink: PTZLink {
     private func reconnect(_ c: NWConnection) {
         guard c === conn else { return }
         online = false
+        down = true
         c.cancel()
         queue.asyncAfter(deadline: .now() + 3) { [weak self] in
             guard let self, c === self.conn else { return }
@@ -733,7 +752,7 @@ final class VISCALink: PTZLink {
     private func transmit(_ visca: [UInt8], _ cmd: Cmd, queued: Date, dropped: Int, tries: Int = 0, limit: Int = 10) {
         if cmd == .drive { lastDrive = visca }
         let n = seq &+ 1   // the number `write` gives it
-        if camera.proto == .birdDog, cmd != .other { latest[cmd] = (visca, n, tries, limit); confirm(cmd, n) }
+        if camera.proto == .birdDog, cmd != .other { latest[cmd] = (visca, n, tries, limit); newest[cmd] = n; confirm(cmd, n) }
         if cmd != .other { inFlight.insert(cmd) }
         write(visca, inquiry: false) { [weak self] ok in
             guard let self else { return }
@@ -748,7 +767,8 @@ final class VISCALink: PTZLink {
     /// (12 while it says it's busy), unless something newer has taken its place.
     private func confirm(_ cmd: Cmd, _ n: UInt32) {
         queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, let l = self.latest[cmd], l.seq == n else { return }
+            guard let self, self.conn != nil, let l = self.latest[cmd], l.seq == n else { return }
+            if self.down { self.confirm(cmd, n); return }   // `start` sees to it
             guard l.tries < l.limit else { self.gaveUp(cmd, l.bytes); return }
             guard !self.inFlight.contains(cmd) else { self.confirm(cmd, n); return }
             self.transmit(l.bytes, cmd, queued: Date(), dropped: 0, tries: l.tries + 1, limit: l.limit)
@@ -761,8 +781,25 @@ final class VISCALink: PTZLink {
     private func gaveUp(_ cmd: Cmd, _ bytes: [UInt8]) {
         latest[cmd] = nil
         guard acknowledges, bytes.count > 3 else { return }
-        if cmd == .drive, bytes[2] == 0x06, bytes[3] != 0x01 { drive(pan: 0, tilt: 0) }
-        if cmd == .zoom, bytes[3] == 0x47 { zoom(0) }
+        guard Self.isPlace(bytes) else { return }
+        if cmd == .drive { drive(pan: 0, tilt: 0) } else { zoom(0) }
+    }
+
+    private static func isStop(_ b: [UInt8]) -> Bool {
+        b.count > 5 && ((b[2] == 0x06 && b[3] == 0x01 && b.count > 7 && b[6] == 0x03 && b[7] == 0x03) || (b[2] == 0x04 && b[3] == 0x07 && b[4] == 0x00))
+    }
+    /// A move to a place: pan and tilt, home, or zoom.
+    private static func isPlace(_ b: [UInt8]) -> Bool {
+        b.count > 3 && ((b[2] == 0x06 && (b[3] == 0x02 || b[3] == 0x04)) || (b[2] == 0x04 && b[3] == 0x47))
+    }
+
+    /// Something the camera had taken on didn't work out. If nothing newer has been asked of it,
+    /// a stop is sent again, and a move to a place ends in a stop.
+    private func failed(_ r: (cmd: Cmd, bytes: [UInt8], seq: UInt32, tries: Int, limit: Int)) {
+        guard newest[r.cmd] == r.seq, waiting[r.cmd] == nil else { return }
+        if Self.isStop(r.bytes) {
+            if r.tries < r.limit { transmit(r.bytes, r.cmd, queued: Date(), dropped: 0, tries: r.tries + 1, limit: r.limit) }
+        } else { gaveUp(r.cmd, r.bytes) }
     }
 
     /// Stops whichever of pan and tilt, and zoom, nothing has been said about since.
@@ -775,8 +812,8 @@ final class VISCALink: PTZLink {
     /// be sent again, mustn't cut that short.
     private func takeOver(zoom: Bool) {
         guard camera.proto == .birdDog else { return }
-        lastDrive = nil; latest[.drive] = nil; waiting[.drive] = nil
-        if zoom { latest[.zoom] = nil; waiting[.zoom] = nil }
+        lastDrive = nil; latest[.drive] = nil; waiting[.drive] = nil; newest[.drive] = nil
+        if zoom { latest[.zoom] = nil; waiting[.zoom] = nil; newest[.zoom] = nil }
     }
 
     /// Calls back once the camera has acknowledged every drive and zoom, or after a second.
@@ -964,14 +1001,24 @@ final class VISCALink: PTZLink {
                 let c = unacked.remove(at: mine.at ?? 0)
                 sockets[socket] = c.cmd
                 acknowledges = true
-                if latest[c.cmd]?.seq == c.seq { latest[c.cmd] = nil }
+                if let l = latest[c.cmd], l.seq == c.seq {
+                    running[socket] = (c.cmd, l.bytes, l.seq, l.tries, l.limit)
+                    latest[c.cmd] = nil
+                } else { running[socket] = nil }
                 if c.cmd == .drive { onDriveTiming?(DriveTiming(queued: c.queued, sent: c.sent, ack: Date(), dropped: c.dropped)) }
                 continue
             }
-            if type == 0x50, socket != 0 { sockets[socket] = nil; continue }   // a command completed
+            if type == 0x50, socket != 0 { sockets[socket] = nil; running[socket] = nil; continue }   // a command completed
             if type == 0x60 {
                 let code = m.count > 3 ? m[2] : 0
-                if socket != 0 { sockets[socket] = nil; continue }             // that command failed
+                // A BirdDog can name a socket when turning down a command it never acknowledged:
+                // the number says which it was.
+                let refused = number.map { n in unacked.contains { $0.seq == n } } ?? false
+                if socket != 0, !refused {                                     // that command failed
+                    sockets[socket] = nil
+                    if let r = running.removeValue(forKey: socket) { failed(r) }
+                    continue
+                }
                 if let number, let i = pending.firstIndex(where: { $0.seq == number }) { pending.remove(at: i); continue }
                 let mine = answered(unacked.map { $0.seq }, number)
                 if mine.at == nil, mine.sure { continue }
@@ -1125,14 +1172,41 @@ final class VISCALink: PTZLink {
     }
 
     func autoExposure() {
+        held = nil
         send([0x81, 0x01, 0x04, 0x39, 0x00, 0xFF])
         queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.readExposure() }
+    }
+
+    /// Keeps a change for when the frame rate is known. After five seconds it's too late to be
+    /// wanted: it's dropped, and what the camera really has is shown again.
+    private func hold(_ e: PTZExposure) {
+        var h = held ?? PTZExposure()
+        h.gain = e.gain ?? h.gain; h.shutter = e.shutter ?? h.shutter; h.iris = e.iris ?? h.iris
+        if e.hasWhiteBalance { h.wb = e.wb; h.kelvin = e.kelvin }
+        held = h
+        heldAsk &+= 1
+        let n = heldAsk
+        for i in 0..<5 {
+            queue.asyncAfter(deadline: .now() + Double(i)) { [weak self] in
+                guard let self, self.heldAsk == n, self.held != nil else { return }
+                self.askAbout()
+            }
+        }
+        queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, self.heldAsk == n, self.held != nil else { return }
+            self.held = nil
+            self.readExposure()
+        }
     }
 
     /// These cameras have one exposure mode for all three, not one each as a Canon has:
     /// setting any of gain, shutter or iris puts the camera in manual exposure. So the
     /// picture doesn't jump, the other two are set to what the camera had them at.
     func setExposure(_ e: PTZExposure) {
+        if camera.proto == .birdDog, !formatKnown, e.shutter != nil || held != nil {
+            hold(e)
+            return
+        }
         func direct(_ op: UInt8, _ v: Int) { send([0x81, 0x01, 0x04, op, 0x00, 0x00, UInt8((v >> 4) & 0x0F), UInt8(v & 0x0F), 0xFF]) }
         if e.hasExposure {
             let had = aeMode == 0x03 ? nil : lastExposure?.value

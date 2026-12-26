@@ -268,6 +268,34 @@ final class BirdDogTests: XCTestCase {
         XCTAssertTrue(fake.commands.contains(stop), "left moving")
     }
 
+    /// A move can fail after the camera has taken it on, or be turned down naming a socket.
+    func testAMoveThatFailsEndsInAStop() throws {
+        let go: [UInt8] = [0x81, 0x01, 0x06, 0x02, 4, 3, 0, 1, 2, 6, 0, 0, 0, 5, 0xFF]
+        for answers: [[UInt8]] in [[[0x90, 0x41, 0xFF], [0x90, 0x61, 0x41, 0xFF]], [[0x90, 0x60, 0x02, 0xFF]], [[0x90, 0x61, 0x02, 0xFF]]] {
+            let (fake, ptz, cam) = try start()
+            wait(3) { ptz.online.contains(cam.id) }
+            fake.answer(go, with: answers)
+            ptz.drive(x: 1, y: 0, camera: cam.id)
+            wait(0.2)
+            ptz.trackGo(to: PTZPosition(pan: 294, tilt: 5, zoom: 0), zoom: false, camera: cam.id)
+            wait(2) { fake.commands.contains(self.stop) }
+            XCTAssertTrue(fake.commands.contains(stop), "left moving after \(answers)")
+        }
+    }
+
+    /// Which position a shutter speed is depends on the frame rate, so a change waits for it.
+    func testAShutterSpeedWaitsForTheFrameRate() throws {
+        let (fake, ptz, cam) = try start(format: "")
+        wait(3) { ptz.exposure[cam.id] != nil }
+        let fiftieth: [UInt8] = [0x81, 0x01, 0x04, 0x4A, 0, 0, 0, 6, 0xFF]
+        ptz.setExposure(PTZExposure(shutter: 50), camera: cam.id)
+        wait(0.5)
+        XCTAssertFalse(fake.commands.contains(fiftieth))
+        fake.format = "1080p50"
+        wait(3) { fake.commands.contains(fiftieth) }
+        XCTAssertTrue(fake.commands.contains(fiftieth))
+    }
+
     /// Saving an exposure waits for the camera's answers, and says so if they never come.
     func testSavingAnExposureWaitsForIt() throws {
         let (fake, ptz, cam) = try start()
@@ -331,7 +359,7 @@ final class FakeBirdDog {
     private let queue = DispatchQueue(label: "fake.birddog")
     private let lock = NSLock()
     private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false, _refusing = false, _heard = 0
-    private var _format: String, _losing: (what: [UInt8], times: Int)?, _lost: [[UInt8]] = []
+    private var _format: String, _losing: (what: [UInt8], times: Int)?, _lost: [[UInt8]] = [], _answers: [[UInt8]: [[UInt8]]] = [:]
     let port: UInt16, apiPort: UInt16
 
     var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
@@ -342,6 +370,9 @@ final class FakeBirdDog {
         get { lock.lock(); defer { lock.unlock() }; return _format }
         set { lock.lock(); _format = newValue; lock.unlock() }
     }
+    /// Answers this message like this, not as usual.
+    func answer(_ what: [UInt8], with: [[UInt8]]) { lock.lock(); _answers[what] = with; lock.unlock() }
+    private func special(_ v: [UInt8]) -> [[UInt8]]? { lock.lock(); defer { lock.unlock() }; return _answers[v] }
     /// Whether its web API turns down every POST.
     var refusing: Bool {
         get { lock.lock(); defer { lock.unlock() }; return _refusing }
@@ -394,7 +425,7 @@ final class FakeBirdDog {
                 } else if !self.loses(Array(d[8...])) {
                     let v = Array(d[8...])
                     self.lock.lock(); self._commands.append(v); self.lock.unlock()
-                    for r in self.replies(v) {
+                    for r in self.special(v) ?? self.replies(v) {
                         c.send(content: Data([0x01, 0x11, 0, UInt8(r.count)] + d[4..<8] + r), completion: .idempotent)
                     }
                 }
