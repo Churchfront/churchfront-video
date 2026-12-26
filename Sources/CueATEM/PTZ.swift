@@ -2,32 +2,38 @@ import Foundation
 import Network
 import Combine
 
-// PTZ cameras. Three ways in:
+// PTZ cameras. Four ways in:
 // - Canon (HTTP): Canon's own control protocol on port 80 (CR-N series and
 //   other Canon PTZs). Works out of the box and reports the camera's preset names.
-// - VISCA over IP (UDP 52381): Sony, BirdDog, newer PTZOptics, Panasonic in VISCA mode,
+// - VISCA over IP (UDP 52381): Sony, newer PTZOptics, Panasonic in VISCA mode,
 //   Canon when its VISCA setting is on.
 // - VISCA over TCP (5678): PTZOptics and most budget cameras.
+// - BirdDog (P200): VISCA over IP for everything that moves or sets the picture, with
+//   BirdDog's own numbers for exposure and position, and its web API (HTTP 8080) for the
+//   camera's presets, its model and its frame rate.
 
 public enum VISCAProtocol: String, Codable, CaseIterable, Identifiable {
-    case canonXC, sonyUDP, rawTCP
+    case canonXC, sonyUDP, rawTCP, birdDog
     public var id: String { rawValue }
     public var label: String {
         switch self {
         case .canonXC: return "Canon (HTTP)"
         case .sonyUDP: return "VISCA over IP (UDP)"
         case .rawTCP: return "VISCA over TCP"
+        case .birdDog: return "BirdDog (P200)"
         }
     }
     public var defaultPort: UInt16 {
         switch self {
         case .canonXC: return 80
-        case .sonyUDP: return 52381
+        case .sonyUDP, .birdDog: return 52381
         case .rawTCP: return 5678
         }
     }
     /// Canon's HTTP protocol can't save presets without an admin login.
     public var canStorePresets: Bool { self != .canonXC }
+    /// VISCA in UDP packets, each with an 8-byte header.
+    var isUDP: Bool { self == .sonyUDP || self == .birdDog }
 }
 
 /// Where Churchfront Video gets a camera's live picture.
@@ -338,6 +344,8 @@ protocol PTZLink: AnyObject {
     func readZoom(_ done: @escaping (Int?) -> Void)
     /// Move straight to a saved position.
     func goTo(_ p: PTZPosition)
+    /// The same, slowly enough to be seen on Live.
+    func goGently(to p: PTZPosition)
     /// Delete a preset stored on the camera itself. Calls back with nil when it worked, or why not.
     func deletePreset(_ n: Int, _ done: @escaping (String?) -> Void)
     /// Read the exposure now (reported through onExposure).
@@ -349,6 +357,7 @@ protocol PTZLink: AnyObject {
 }
 
 extension PTZLink {
+    func goGently(to p: PTZPosition) { goTo(p) }
     func readShotPosition(_ done: @escaping (PTZPosition?) -> Void) { readPosition(done) }
     func readZoom(_ done: @escaping (Int?) -> Void) { readPosition { done($0?.zoom) } }
 }
@@ -373,17 +382,30 @@ public struct DriveTiming {
 public struct VISCAUnits {
     /// Pan and tilt position counts in one degree.
     public var countsPerDegree: Double
+    /// Tilt counts in one degree, where they differ from pan's.
+    public var tiltCountsPerDegree: Double?
+    /// The fastest pan and tilt speed steps.
+    public var panSpeedMax = 0x18, tiltSpeedMax = 0x14
     /// Zoom position when zoomed all the way in.
     public var zoomMax: Double
     /// Horizontal angle of view zoomed all the way out, in degrees, and the lens's zoom ratio.
     public var wideFOV: Double
     public var zoomRatio: Double
+    /// Measured angles of view by zoom position, in order, where they're known. Used instead
+    /// of the estimate from `wideFOV` and `zoomRatio`.
+    public var fovTable: [(zoom: Double, fov: Double)] = []
     /// Exposure. The camera counts in positions; these say what each one is: shutter position
     /// to the speed's denominator (60 is 1/60), iris position to the f-number times 100.
     /// Gain stays a level, 0 to gainMax, as the camera's own menu shows it.
     public var shutter: [Int: Int] = [:]
     public var iris: [Int: Int] = [:]
     public var gainMax = 0
+    /// Gain position to tenths of a dB, for a make whose steps are known. Empty: gain is a plain level.
+    public var gain: [Int: Int] = [:]
+    /// The command that sets gain directly.
+    public var gainCommand: UInt8 = 0x0C
+    /// Whether the camera takes a color temperature. One that doesn't refuses to be asked for it.
+    public var hasKelvin = true
     /// Color temperature: position 0 is kelvinBase, each step kelvinStep more, up to kelvinTop.
     public var kelvinBase = 2500, kelvinStep = 100, kelvinTop = 8000
 
@@ -405,16 +427,66 @@ public struct VISCAUnits {
         iris: [1: 1100, 2: 960, 3: 800, 4: 680, 5: 560, 6: 480, 7: 400, 8: 340, 9: 280, 10: 240, 11: 200, 12: 180],
         gainMax: 14)
 
+    /// BirdDog P200 (P200A4_A5, firmware 5.5). Pan, tilt and zoom counts and the exposure
+    /// tables are the ones Bitfocus Companion's BirdDog module uses for this camera; the
+    /// camera's own replies fit them. It has no color temperature setting. The angles of
+    /// view were measured on a P200, from how far its picture moved for a known pan (all the
+    /// way out is the lens's stated one). Shutter speeds depend on the frame rate.
+    public static func birdDogP200(fiftyHz: Bool = false) -> VISCAUnits {
+        let speeds = fiftyHz
+            ? [1, 2, 3, 6, 12, 25, 50, 75, 100, 120, 150, 215, 300, 425, 600, 1000, 1250, 1750, 2500, 3500, 6000, 10000]
+            : [1, 2, 4, 8, 15, 30, 60, 90, 100, 125, 180, 250, 350, 500, 725, 1000, 1500, 2000, 3000, 4000, 6000, 10000]
+        let gains = [0, 36, 71, 107, 143, 178, 214, 250, 286, 321, 357, 393, 428, 464, 500]
+        return VISCAUnits(
+            countsPerDegree: 9.48, tiltCountsPerDegree: 13.12, panSpeedMax: 21, tiltSpeedMax: 18,
+            zoomMax: 16384, wideFOV: 63.7, zoomRatio: 30,
+            fovTable: [(0, 63.7), (2000, 51.9), (4000, 40.1), (6000, 31.2), (8000, 22.9), (9500, 17.7), (11000, 12.9),
+                       (12000, 10.1), (13000, 7.8), (14000, 5.9), (15000, 4.5), (16000, 3.1), (16384, 2.4)],
+            shutter: Dictionary(uniqueKeysWithValues: speeds.enumerated().map { ($0.offset, $0.element) }),
+            iris: [5: 1400, 6: 1100, 7: 960, 8: 800, 9: 680, 10: 560, 11: 480, 12: 400, 13: 340, 14: 280, 15: 240, 16: 200, 17: 160],
+            gainMax: 15,
+            gain: Dictionary(uniqueKeysWithValues: gains.enumerated().map { ($0.offset + 1, $0.element) }),
+            gainCommand: 0x4C, hasKelvin: false)
+    }
+
     public func fov(zoom: Int) -> Double {
-        wideFOV * pow(1 / zoomRatio, min(1, max(0, Double(zoom) / zoomMax)))
+        if let first = fovTable.first, let last = fovTable.last {
+            let z = min(last.zoom, max(first.zoom, Double(zoom)))
+            let i = max(1, fovTable.firstIndex { $0.zoom >= z } ?? 1)
+            let a = fovTable[i - 1], b = fovTable[i]
+            return a.fov * pow(b.fov / a.fov, (z - a.zoom) / (b.zoom - a.zoom))
+        }
+        return wideFOV * pow(1 / zoomRatio, min(1, max(0, Double(zoom) / zoomMax)))
     }
 
     /// As a Canon reports it: pan and tilt in hundredths of a degree (right and up positive),
     /// zoom as the horizontal angle of view in hundredths of a degree.
     public func position(pan: Int, tilt: Int, zoom: Int) -> PTZPosition {
         PTZPosition(pan: Int((Double(pan) / countsPerDegree * 100).rounded()),
-                    tilt: Int((Double(tilt) / countsPerDegree * 100).rounded()),
+                    tilt: Int((Double(tilt) / (tiltCountsPerDegree ?? countsPerDegree) * 100).rounded()),
                     zoom: Int((fov(zoom: zoom) * 100).rounded()))
+    }
+}
+
+/// The speeds a camera can really turn at, in degrees a second, for one that has only a few:
+/// each speed step that was measured, slowest first.
+public struct DriveSteps {
+    public let pan: [(step: Int, speed: Double)]
+    public let tilt: [(step: Int, speed: Double)]
+
+    /// Measured on a P200, the same at every zoom. Step 1 is left out: pan doesn't move at
+    /// all on it, and tilt creeps at an eighth of a degree a second.
+    public static let birdDogP200 = DriveSteps(
+        pan: [(2, 2.9), (3, 4.9), (4, 9.0), (6, 15.0), (9, 29.6)],
+        tilt: [(2, 3.6), (3, 11.1), (4, 16.4), (6, 30.3)])
+
+    public func step(pan v: Double) -> Int { Self.nearest(v, pan) }
+    public func step(tilt v: Double) -> Int { Self.nearest(v, tilt) }
+
+    /// The step nearest a speed, signed; 0 when that's nearer to standing still.
+    private static func nearest(_ v: Double, _ steps: [(step: Int, speed: Double)]) -> Int {
+        guard let s = steps.min(by: { abs($0.speed - abs(v)) < abs($1.speed - abs(v)) }), abs(v) >= steps[0].speed / 2 else { return 0 }
+        return v < 0 ? -s.step : s.step
     }
 }
 
@@ -457,26 +529,31 @@ final class VISCALink: PTZLink {
     private var posAsk = 0
     /// Inquiries sent and not yet answered, oldest first. A reply doesn't say what it answers;
     /// see `received` for how it's matched.
-    private enum Inq { case panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
+    private enum Inq { case power, panTilt, zoom, aeMode, shutter, iris, gain, wbMode, colorTemp
         var length: Int { switch self { case .panTilt: return 11; case .zoom, .shutter, .iris, .gain: return 7; default: return 4 } }
     }
     private var pending: [(kind: Inq, at: Date)] = []
-    private let units = VISCAUnits.ptzOptics
+    private var units: VISCAUnits
     // The exposure being read, and the last one read.
     private var reading = CameraExposure()
     private var aeMode = -1
     private var lastExposure: CameraExposure?
+    /// When a BirdDog last sent anything (UDP itself never says a camera has gone).
+    private var lastHeard = Date.distantPast
+    private var api: BirdDogAPI?
 
     init(_ camera: PTZCamera, queue: DispatchQueue) {
         self.camera = camera
         self.queue = queue
+        units = camera.proto == .birdDog ? .birdDogP200() : .ptzOptics
+        if camera.proto == .birdDog { api = BirdDogAPI(host: camera.host) }
     }
 
     func start() {
         rx.removeAll(); pending.removeAll(); unacked.removeAll(); sockets.removeAll(); inFlight.removeAll(); waiting.removeAll()
         guard !camera.host.isEmpty, let port = NWEndpoint.Port(rawValue: camera.port) else { return }
         let params: NWParameters
-        if camera.proto == .sonyUDP {
+        if camera.proto.isUDP {
             params = .udp
         } else {
             // Keepalive notices a camera that lost power or was unplugged, which never closes the stream.
@@ -517,6 +594,37 @@ final class VISCALink: PTZLink {
             // Reset the camera's sequence number, then ask for power so we know it answers.
             c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
             send([0x81, 0x09, 0x04, 0x00, 0xFF], inquiry: true)
+        } else if camera.proto == .birdDog {
+            seq = 0
+            c.send(content: Data([0x02, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0x01]), completion: .contentProcessed { _ in })
+            checkAnswering(c)
+        }
+    }
+
+    /// Asks a BirdDog for its power state every few seconds, so one that's unplugged shows as
+    /// not answering, and one that's switched on later (or comes back) is picked up by itself.
+    private func checkAnswering(_ c: NWConnection) {
+        guard c === conn else { return }
+        if online, Date().timeIntervalSince(lastHeard) > 10 { online = false }
+        ask(.power, [0x81, 0x09, 0x04, 0x00, 0xFF])
+        queue.asyncAfter(deadline: .now() + 4) { [weak self, weak c] in
+            guard let self, let c else { return }
+            self.checkAnswering(c)
+        }
+    }
+
+    /// A BirdDog has just started answering: read its model, frame rate and exposure.
+    private func birdDogAnswered() {
+        readExposure()
+        api?.model { [weak self] m in self?.queue.async { if let self, let m { self.onModel?(m) } } }
+        api?.videoFormat { [weak self] f in
+            self?.queue.async {
+                guard let self, let f else { return }
+                let fifty = BirdDogAPI.isFiftyHz(f)
+                guard fifty != (self.units.shutter[6] == 50) else { return }
+                self.units = .birdDogP200(fiftyHz: fifty)
+                self.readExposure()
+            }
         }
     }
 
@@ -525,16 +633,24 @@ final class VISCALink: PTZLink {
     private func receive(_ c: NWConnection) {
         let handler: (Data?, NWConnection.ContentContext?, Bool, NWError?) -> Void = { [weak self] data, _, done, err in
             guard let self, c === self.conn else { return }
-            if let data, !data.isEmpty { self.online = true; self.received(data) }
+            if let data, !data.isEmpty {
+                let was = self.online
+                self.online = true
+                self.lastHeard = Date()
+                self.received(data)
+                if !was, self.camera.proto == .birdDog { self.birdDogAnswered() }
+            }
             // A TCP camera that reboots closes the stream (or errors) without the connection
             // ever leaving .ready, so reconnect here or every later command goes nowhere.
+            // A BirdDog restarting can refuse a packet, which ends a UDP connection's receiving too.
+            if self.camera.proto == .birdDog, err != nil { self.reconnect(c); return }
             if self.camera.proto == .rawTCP, err != nil || (done && (data?.isEmpty ?? true)) {
                 self.reconnect(c)
                 return
             }
             if err == nil { self.receive(c) }
         }
-        if camera.proto == .sonyUDP { c.receiveMessage(completion: handler) }
+        if camera.proto.isUDP { c.receiveMessage(completion: handler) }
         else { c.receive(minimumIncompleteLength: 1, maximumLength: 4096, completion: handler) }
     }
 
@@ -605,14 +721,20 @@ final class VISCALink: PTZLink {
     }
 
     func drive(pan: Double, tilt: Double) {
-        let ps = pan == 0 ? 1 : max(1, min(0x18, Int((pan * pan * 24).rounded())))
-        let ts = tilt == 0 ? 1 : max(1, min(0x14, Int((tilt * tilt * 20).rounded())))
+        let ps = pan == 0 ? 1 : max(1, min(units.panSpeedMax, Int((pan * pan * Double(units.panSpeedMax)).rounded())))
+        let ts = tilt == 0 ? 1 : max(1, min(units.tiltSpeedMax, Int((tilt * tilt * Double(units.tiltSpeedMax)).rounded())))
         let p: UInt8 = pan == 0 ? 0x03 : (pan < 0 ? 0x01 : 0x02)
         let t: UInt8 = tilt == 0 ? 0x03 : (tilt > 0 ? 0x01 : 0x02)
         command([0x81, 0x01, 0x06, 0x01, UInt8(ps), UInt8(ts), p, t, 0xFF], .drive)
     }
 
     func driveRaw(pan: Int, tilt: Int) {
+        if camera.proto == .birdDog {
+            let p = DriveSteps.birdDogP200.step(pan: Double(pan) / 100), t = DriveSteps.birdDogP200.step(tilt: Double(tilt) / 100)
+            command([0x81, 0x01, 0x06, 0x01, UInt8(max(1, abs(p))), UInt8(max(1, abs(t))),
+                     p == 0 ? 0x03 : (p < 0 ? 0x01 : 0x02), t == 0 ? 0x03 : (t > 0 ? 0x01 : 0x02), 0xFF], .drive)
+            return
+        }
         func v(_ r: Int) -> Double { r == 0 ? 0 : (r < 0 ? -1 : 1) * min(1, (Double(abs(r)) / 10000).squareRoot() * 1.8) }
         drive(pan: v(pan), tilt: v(tilt))
     }
@@ -626,8 +748,14 @@ final class VISCALink: PTZLink {
     func autoFocus(_ on: Bool) { send([0x81, 0x01, 0x04, 0x38, on ? 0x02 : 0x03, 0xFF]) }
     func focusOnce() { send([0x81, 0x01, 0x04, 0x18, 0x01, 0xFF]) }
     func home() { send([0x81, 0x01, 0x06, 0x04, 0xFF]) }
-    func recall(_ n: Int) { send([0x81, 0x01, 0x04, 0x3F, 0x02, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF]) }
-    func store(_ n: Int) { send([0x81, 0x01, 0x04, 0x3F, 0x01, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF]) }
+    func recall(_ n: Int) {
+        if let api { api.recall(n); return }
+        send([0x81, 0x01, 0x04, 0x3F, 0x02, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF])
+    }
+    func store(_ n: Int) {
+        if let api { api.save(n); return }
+        send([0x81, 0x01, 0x04, 0x3F, 0x01, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF])
+    }
     // VISCA cameras keep shots in their own presets (store/recall above) for now.
 
     /// Where the camera is, in the same units a Canon reports (see VISCAUnits): asks for pan
@@ -689,7 +817,9 @@ final class VISCALink: PTZLink {
     /// matched by its kind, never just by order, and nothing waits on a reply that may not come.
     private func received(_ data: Data) {
         // VISCA over IP puts an 8-byte header in front of each message.
-        rx.append(contentsOf: camera.proto == .sonyUDP ? data.dropFirst(8) : data[...])
+        // One that starts with 02 answers the sequence reset: it isn't a VISCA message.
+        if camera.proto.isUDP, data.first == 0x02 { return }
+        rx.append(contentsOf: camera.proto.isUDP ? data.dropFirst(8) : data[...])
         while let end = rx.firstIndex(of: 0xFF) {
             let m = Array(rx[...end])
             rx.removeSubrange(...end)
@@ -736,6 +866,7 @@ final class VISCALink: PTZLink {
             }
             let low = m.count == 7 ? (Int(m[4] & 0x0F) << 4) | Int(m[5] & 0x0F) : Int(m[2])
             switch kind {
+            case .power: break
             case .panTilt, .zoom:
                 if kind == .panTilt { posPanTilt = (word(2), word(6)) } else {
                     posZoom = word(2)
@@ -757,22 +888,28 @@ final class VISCALink: PTZLink {
                 reading.gainAuto = low != 0x03
             case .shutter: reading.value.shutter = units.shutter[low]
             case .iris: reading.value.iris = units.iris[low]
-            case .gain: reading.value.gain = low
+            case .gain: reading.value.gain = units.gain.isEmpty ? low : units.gain[low]
             case .wbMode:
                 reading.value.wb = [0x00: "auto", 0x01: "tungsten", 0x02: "daylight", 0x20: "kelvin"][low] ?? "custom"
+                if !units.hasKelvin { finishReading() }
             case .colorTemp:
                 reading.value.kelvin = min(units.kelvinTop, units.kelvinBase + low * units.kelvinStep)
-                reading.gainIsLevel = true
-                reading.hasAutoMode = true
-                reading.gainList = Array(0...units.gainMax)
-                reading.shutterList = units.shutter.values.sorted()
-                reading.irisList = units.iris.values.sorted()
                 reading.kelvinList = Array(stride(from: units.kelvinBase, through: units.kelvinTop, by: units.kelvinStep))
-                lastExposure = reading
-                onExposure?(reading)
+                finishReading()
             }
         }
         if rx.count > 256 { rx.removeAll() }
+    }
+
+    /// The last of the exposure answers is in: fill in what the camera accepts and report it.
+    private func finishReading() {
+        reading.gainIsLevel = units.gain.isEmpty
+        reading.hasAutoMode = true
+        reading.gainList = units.gain.isEmpty ? Array(0...units.gainMax) : units.gain.values.sorted()
+        reading.shutterList = units.shutter.values.sorted()
+        reading.irisList = units.iris.values.sorted()
+        lastExposure = reading
+        onExposure?(reading)
     }
 
     private var unackedIsOlderThanInquiry: Bool {
@@ -788,7 +925,7 @@ final class VISCALink: PTZLink {
         ask(.iris, [0x81, 0x09, 0x04, 0x4B, 0xFF])
         ask(.gain, [0x81, 0x09, 0x04, 0x4C, 0xFF])
         ask(.wbMode, [0x81, 0x09, 0x04, 0x35, 0xFF])
-        ask(.colorTemp, [0x81, 0x09, 0x04, 0x20, 0xFF])
+        if units.hasKelvin { ask(.colorTemp, [0x81, 0x09, 0x04, 0x20, 0xFF]) }
     }
 
     func autoExposure() {
@@ -806,10 +943,13 @@ final class VISCALink: PTZLink {
             send([0x81, 0x01, 0x04, 0x39, 0x03, 0xFF])
             if let v = e.shutter ?? had?.shutter, let p = units.position(of: v, in: units.shutter) { direct(0x4A, p) }
             if let v = e.iris ?? had?.iris, let p = units.position(of: v, in: units.iris) { direct(0x4B, p) }
-            if let v = e.gain ?? had?.gain { direct(0x0C, max(0, min(units.gainMax, v))) }
+            if let v = e.gain ?? had?.gain {
+                if units.gain.isEmpty { direct(units.gainCommand, max(0, min(units.gainMax, v))) }
+                else if let p = units.position(of: v, in: units.gain) { direct(units.gainCommand, p) }
+            }
         }
         // White balance: a kelvin value sets color temperature mode; a mode alone sets just that.
-        if let k = e.kelvin, e.wb == nil || e.wb == "kelvin" {
+        if let k = e.kelvin, units.hasKelvin, e.wb == nil || e.wb == "kelvin" {
             let p = max(0, min((units.kelvinTop - units.kelvinBase) / units.kelvinStep, (k - units.kelvinBase) / units.kelvinStep))
             send([0x81, 0x01, 0x04, 0x35, 0x20, 0xFF])
             send([0x81, 0x01, 0x04, 0x20, UInt8((p >> 4) & 0x0F), UInt8(p & 0x0F), 0xFF])
@@ -822,15 +962,68 @@ final class VISCALink: PTZLink {
 
     /// Straight to a saved shot (in the camera's own counts, from readShotPosition): pan and
     /// tilt together at a brisk speed, and zoom.
-    func goTo(_ p: PTZPosition) {
+    func goTo(_ p: PTZPosition) { go(p, pan: 0x14, tilt: 0x12) }
+    func goGently(to p: PTZPosition) { go(p, pan: 4, tilt: 3) }
+
+    private func go(_ p: PTZPosition, pan: UInt8, tilt: UInt8) {
         func nibbles(_ v: Int) -> [UInt8] { (0..<4).map { UInt8((v >> (12 - 4 * $0)) & 0x0F) } }
-        send([0x81, 0x01, 0x06, 0x02, 0x14, 0x12] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF])
+        send([0x81, 0x01, 0x06, 0x02, pan, tilt] + nibbles(p.pan) + nibbles(p.tilt) + [0xFF])
         send([0x81, 0x01, 0x04, 0x47] + nibbles(max(0, p.zoom)) + [0xFF])
     }
     /// Clears a preset slot on the camera. The camera can't say whether the slot held anything.
     func deletePreset(_ n: Int, _ done: @escaping (String?) -> Void) {
+        if api != nil { done("Churchfront Video can't clear a preset on a BirdDog camera. Save a new position over it instead."); return }
         send([0x81, 0x01, 0x04, 0x3F, 0x00, UInt8(clamping: n - 1 + camera.firstPreset), 0xFF])
         done(nil)
+    }
+}
+
+// MARK: - BirdDog's web API
+
+/// The parts of a BirdDog camera's own web API (HTTP, port 8080) that VISCA doesn't cover, or
+/// that BirdDog documents for the P200 only here: its presets, model and video format.
+/// Exposure is read over VISCA instead: the API can go on giving old values.
+public final class BirdDogAPI {
+    /// Only changed by tests.
+    public static var port: UInt16 = 8080
+    private let base: String
+    private let http: URLSession
+
+    public init(host: String) {
+        base = "http://\(host):\(Self.port)/"
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 3
+        http = URLSession(configuration: c)
+    }
+
+    deinit { http.finishTasksAndInvalidate() }
+
+    public func recall(_ n: Int) { post("recall", ["Preset": "Preset-\(n)"]) }
+    public func save(_ n: Int) { post("save", ["Preset": "Preset-\(n)"]) }
+
+    /// "BirdDog P200A4_A5".
+    func model(_ done: @escaping (String?) -> Void) { get("about") { done($0?["HardwareVersion"] as? String) } }
+    /// "1080p59.94".
+    func videoFormat(_ done: @escaping (String?) -> Void) { get("encodesetup") { done($0?["VideoFormat"] as? String) } }
+
+    /// Whether a video format such as 1080p25 or 1080i50 uses the 50 Hz shutter speeds.
+    static func isFiftyHz(_ format: String) -> Bool { format.hasSuffix("25") || format.hasSuffix("50") }
+
+    private func post(_ path: String, _ body: [String: String]) {
+        guard let url = URL(string: base + path) else { return }
+        var q = URLRequest(url: url)
+        q.httpMethod = "POST"
+        q.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        q.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        http.dataTask(with: q).resume()
+    }
+
+    private func get(_ path: String, _ done: @escaping ([String: Any]?) -> Void) {
+        guard let url = URL(string: base + path) else { done(nil); return }
+        http.dataTask(with: url) { data, _, _ in
+            // These answers are a few hundred bytes: anything big isn't one.
+            done(data.flatMap { $0.count <= 65_536 ? $0 : nil }.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any])
+        }.resume()
     }
 }
 
@@ -1312,6 +1505,9 @@ public final class PTZController: ObservableObject {
     /// Pan and tilt for auto tracking in the camera's own speed units (Canon: hundredths of a
     /// degree a second), signed, without counting as a manual move.
     public func trackDriveRaw(pan: Int, tilt: Int, camera: UUID) { with(camera) { $0.driveRaw(pan: pan, tilt: tilt) } }
+
+    /// Back to a place auto tracking has been, without counting as a manual move.
+    public func trackGo(to p: PTZPosition, camera: UUID) { with(camera) { $0.goGently(to: p) } }
 
     /// Where a camera is now (Canon: pan and tilt in hundredths of a degree, zoom as the
     /// horizontal angle of view in hundredths of a degree), on main; nil if it can't say.

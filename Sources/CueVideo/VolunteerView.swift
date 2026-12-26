@@ -582,7 +582,9 @@ struct ExposureControls: View {
             let j = max(0, min(list.count - 1, (i ?? list.count / 2) + (warmer ? 2 : -2)))
             ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: list[j]), camera: camera.id)
         }
-        let others = ptz.cameras.filter { $0.id != camera.id && ptz.exposure[$0.id]?.value.wb != nil }
+        let others = ptz.cameras.filter { $0.id != camera.id && ptz.exposure[$0.id]?.value.wb != nil
+            // A camera with no color temperature setting can't match one that's using it.
+            && !(list.isEmpty && ptz.exposure[$0.id]?.value.wb == "kelvin") }
         return HStack(spacing: 4) {
             Text("White").font(.sans(11, .semibold)).foregroundStyle(T.inkSubtle).frame(width: 46, alignment: .leading)
             stepButton("snowflake", "Cooler (bluer)") { step(false) }
@@ -590,9 +592,11 @@ struct ExposureControls: View {
                 Button("Auto") { ptz.setExposure(PTZExposure(wb: "auto"), camera: camera.id) }
                 Button("Daylight") { ptz.setExposure(PTZExposure(wb: "daylight"), camera: camera.id) }
                 Button("Tungsten") { ptz.setExposure(PTZExposure(wb: "tungsten"), camera: camera.id) }
-                Divider()
-                ForEach([3200, 4300, 5600], id: \.self) { v in
-                    Button("\(v) K") { ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: v), camera: camera.id) }
+                if !list.isEmpty {
+                    Divider()
+                    ForEach([3200, 4300, 5600], id: \.self) { v in
+                        Button("\(v) K") { ptz.setExposure(PTZExposure(wb: "kelvin", kelvin: v), camera: camera.id) }
+                    }
                 }
                 if !others.isEmpty {
                     Divider()

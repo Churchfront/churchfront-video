@@ -1,0 +1,231 @@
+import XCTest
+import Network
+import CueATEM
+
+/// BirdDog P200s: VISCA over IP with BirdDog's own numbers, and its web API for presets.
+/// The pretend camera answers as real ones (firmware 5.5.114) were seen to.
+final class BirdDogTests: XCTestCase {
+    /// Held for the whole test: it stops answering once it's let go.
+    private var fake: FakeBirdDog?
+
+    override func tearDown() {
+        UserDefaults.standard.removeObject(forKey: "ptzCameras")
+        BirdDogAPI.port = 8080
+        fake = nil
+    }
+
+    private func wait(_ seconds: Double, until: () -> Bool = { false }) {
+        let end = Date().addingTimeInterval(seconds)
+        while Date() < end, !until() { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+
+    private func start(format: String = "1080p59.94") throws -> (FakeBirdDog, PTZController, PTZCamera) {
+        let fake = try FakeBirdDog(format: format)
+        self.fake = fake
+        BirdDogAPI.port = fake.apiPort
+        var cam = PTZCamera(); cam.host = "127.0.0.1"; cam.port = fake.port; cam.proto = .birdDog
+        let ptz = PTZController(load: false)
+        ptz.cameras = [cam]
+        return (fake, ptz, cam)
+    }
+
+    func testConfigNamesTheProtocolAndGetsThePort() throws {
+        let c = try JSONDecoder().decode(PTZCamera.self, from: Data(#"{"host":"192.0.2.5","proto":"birdDog"}"#.utf8))
+        XCTAssertEqual(c.proto, .birdDog)
+        XCTAssertEqual(c.port, 52381)
+    }
+
+    /// It has no color temperature and refuses to be asked for one; exposure must still show.
+    func testExposureIsReadInBirdDogUnits() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil && ptz.models[cam.id] != nil }
+        let e = try XCTUnwrap(ptz.exposure[cam.id], "exposure was never reported")
+        XCTAssertEqual(e.value.shutter, 125)     // position 9 at 59.94
+        XCTAssertEqual(e.value.iris, 680)        // position 9
+        XCTAssertEqual(e.value.gain, 321)        // position 10: 32.1 dB
+        XCTAssertEqual(e.value.wb, "tungsten")   // indoor
+        XCTAssertFalse(e.gainAuto)
+        XCTAssertTrue(e.kelvinList.isEmpty)
+        XCTAssertEqual(ptz.models[cam.id], "BirdDog P200A4_A5")
+        XCTAssertFalse(fake.commands.contains { $0.count > 3 && $0[1] == 0x09 && $0[3] == 0x20 }, "asked for color temperature")
+    }
+
+    func testFiftyHzCamerasUseTheirOwnShutterSpeeds() throws {
+        let (_, ptz, cam) = try start(format: "1080p50")
+        wait(3) { ptz.exposure[cam.id]?.value.shutter == 120 }
+        XCTAssertEqual(ptz.exposure[cam.id]?.value.shutter, 120)
+    }
+
+    func testSettingExposureSendsBirdDogPositions() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil }
+        ptz.setExposure(PTZExposure(gain: 71, shutter: 60, iris: 160), camera: cam.id)
+        let want: [[UInt8]] = [[0x81, 0x01, 0x04, 0x39, 0x03, 0xFF],
+                               [0x81, 0x01, 0x04, 0x4A, 0, 0, 0, 6, 0xFF],
+                               [0x81, 0x01, 0x04, 0x4B, 0, 0, 1, 1, 0xFF],
+                               [0x81, 0x01, 0x04, 0x4C, 0, 0, 0, 3, 0xFF]]
+        wait(2) { want.allSatisfy(fake.commands.contains) }
+        for w in want { XCTAssertTrue(fake.commands.contains(w), "never sent \(w)") }
+    }
+
+    func testDriveStaysWithinTheCamerasSpeedsAndStops() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.drive(x: 1, y: 1, camera: cam.id)
+        let full: [UInt8] = [0x81, 0x01, 0x06, 0x01, 21, 18, 0x02, 0x01, 0xFF]
+        wait(1) { fake.commands.contains(full) }
+        XCTAssertTrue(fake.commands.contains(full))
+        ptz.stopDrive(camera: cam.id)
+        let stop: [UInt8] = [0x81, 0x01, 0x06, 0x01, 1, 1, 0x03, 0x03, 0xFF]
+        wait(1) { fake.commands.contains(stop) }
+        XCTAssertTrue(fake.commands.contains(stop))
+    }
+
+    func testPositionInDegreesAndInCounts() throws {
+        let (_, ptz, cam) = try start()
+        wait(3) { ptz.exposure[cam.id] != nil }
+        var degrees: PTZPosition?, counts: PTZPosition?
+        ptz.readPosition(camera: cam.id) { degrees = $0 }
+        wait(1) { degrees != nil }
+        ptz.readShotPosition(camera: cam.id) { counts = $0 }
+        wait(1) { counts != nil }
+        XCTAssertEqual(counts, PTZPosition(pan: 294, tilt: -5, zoom: 0))
+        XCTAssertEqual(degrees?.pan, 3101)       // 294 counts at 9.48 a degree
+        XCTAssertEqual(degrees?.zoom, 6370)
+    }
+
+    /// Zoom positions and the angles of view measured for them.
+    func testZoomUsesTheMeasuredAngles() {
+        let u = VISCAUnits.birdDogP200()
+        XCTAssertEqual(u.fov(zoom: 0), 63.7, accuracy: 0.01)
+        XCTAssertEqual(u.fov(zoom: 11000), 12.9, accuracy: 0.01)
+        XCTAssertEqual(u.fov(zoom: 16384), 2.4, accuracy: 0.01)
+        XCTAssertEqual(u.fov(zoom: 12500), 8.88, accuracy: 0.05)
+        XCTAssertEqual(u.fov(zoom: 20000), 2.4, accuracy: 0.01)
+    }
+
+    func testTrackingSpeedsBecomeTheCamerasSteps() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        ptz.trackDriveRaw(pan: 290, tilt: -360, camera: cam.id)
+        let want: [UInt8] = [0x81, 0x01, 0x06, 0x01, 2, 2, 0x02, 0x02, 0xFF]
+        wait(1) { fake.commands.contains(want) }
+        XCTAssertTrue(fake.commands.contains(want))
+    }
+
+    func testPresetsGoThroughTheWebAPI() throws {
+        let (fake, ptz, cam) = try start()
+        ptz.recall(3, camera: cam.id)
+        wait(2) { fake.posts.contains { $0.hasPrefix("/recall") } }
+        XCTAssertEqual(fake.posts.first, #"/recall {"Preset":"Preset-3"}"#)
+        XCTAssertFalse(fake.commands.contains { $0.count > 3 && $0[3] == 0x3F }, "recalled over VISCA as well")
+        var why: String?
+        ptz.deleteCameraPreset(3, camera: cam.id) { why = $0 }
+        wait(1) { why != nil }
+        XCTAssertNotNil(why)
+    }
+
+    /// Cameras get switched on after the app, and unplugged while it runs.
+    func testACameraThatStartsLateAndLeavesIsNoticed() throws {
+        let (fake, ptz, cam) = try start()
+        wait(3) { ptz.online.contains(cam.id) }
+        XCTAssertTrue(ptz.online.contains(cam.id))
+        fake.silent = true
+        wait(16) { !ptz.online.contains(cam.id) }
+        XCTAssertFalse(ptz.online.contains(cam.id), "still shown as answering")
+        fake.silent = false
+        wait(6) { ptz.online.contains(cam.id) }
+        XCTAssertTrue(ptz.online.contains(cam.id), "didn't come back by itself")
+    }
+}
+
+/// A pretend P200: VISCA over UDP, and the web API.
+final class FakeBirdDog {
+    private let udp: NWListener, tcp: NWListener
+    private let queue = DispatchQueue(label: "fake.birddog")
+    private let lock = NSLock()
+    private var _commands: [[UInt8]] = [], _posts: [String] = [], _silent = false
+    private let format: String
+    let port: UInt16, apiPort: UInt16
+
+    var commands: [[UInt8]] { lock.lock(); defer { lock.unlock() }; return _commands }
+    /// "/path body" of each POST.
+    var posts: [String] { lock.lock(); defer { lock.unlock() }; return _posts }
+    var silent: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _silent }
+        set { lock.lock(); _silent = newValue; lock.unlock() }
+    }
+
+    init(format: String) throws {
+        self.format = format
+        udp = try NWListener(using: .udp, on: .any)
+        tcp = try NWListener(using: .tcp, on: .any)
+        let ready = DispatchSemaphore(value: 0)
+        var onUDP: ((NWConnection) -> Void)?, onTCP: ((NWConnection) -> Void)?
+        let q = queue
+        udp.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        tcp.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        udp.newConnectionHandler = { c in q.async { c.start(queue: q); onUDP?(c) } }
+        tcp.newConnectionHandler = { c in q.async { c.start(queue: q); onTCP?(c) } }
+        udp.start(queue: q); tcp.start(queue: q)
+        guard ready.wait(timeout: .now() + 3) == .success, ready.wait(timeout: .now() + 3) == .success,
+              let u = udp.port?.rawValue, let t = tcp.port?.rawValue else { throw URLError(.cannotConnectToHost) }
+        port = u; apiPort = t
+        onUDP = { [weak self] in self?.visca($0) }
+        onTCP = { [weak self] in self?.http($0, Data()) }
+    }
+
+    deinit { udp.cancel(); tcp.cancel() }
+
+    private func visca(_ c: NWConnection) {
+        c.receiveMessage { [weak self] data, _, _, err in
+            guard let self else { return }
+            if let d = data.map({ [UInt8]($0) }), d.count > 8, !self.silent {
+                if d[0] == 0x02 {
+                    c.send(content: Data([0x02, 0x01, 0, 1, 0, 0, 0, 0, 0x01]), completion: .idempotent)
+                } else {
+                    let v = Array(d[8...])
+                    self.lock.lock(); self._commands.append(v); self.lock.unlock()
+                    for r in self.replies(v) {
+                        c.send(content: Data([0x01, 0x11, 0, UInt8(r.count)] + d[4..<8] + r), completion: .idempotent)
+                    }
+                }
+            }
+            if err == nil { self.visca(c) }
+        }
+    }
+
+    private func replies(_ v: [UInt8]) -> [[UInt8]] {
+        guard v[1] == 0x09 else { return [[0x90, 0x41, 0xFF], [0x90, 0x51, 0xFF]] }
+        switch (v[2], v[3]) {
+        case (0x06, 0x12): return [[0x90, 0x50, 0, 1, 2, 6, 0xF, 0xF, 0xF, 0xB, 0xFF]]
+        case (0x04, 0x47): return [[0x90, 0x50, 0, 0, 0, 0, 0xFF]]
+        case (0x04, 0x00): return [[0x90, 0x50, 0x02, 0xFF]]
+        case (0x04, 0x39): return [[0x90, 0x50, 0x03, 0xFF]]
+        case (0x04, 0x35): return [[0x90, 0x50, 0x01, 0xFF]]
+        case (0x04, 0x4A), (0x04, 0x4B): return [[0x90, 0x50, 0, 0, 0, 9, 0xFF]]
+        case (0x04, 0x4C): return [[0x90, 0x50, 0, 0, 0, 0xA, 0xFF]]
+        default: return [[0x90, 0x60, 0x02, 0xFF]]
+        }
+    }
+
+    private func http(_ c: NWConnection, _ got: Data) {
+        c.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, done, err in
+            guard let self else { return }
+            let text = String(decoding: got + (data ?? Data()), as: UTF8.self)
+            let parts = text.components(separatedBy: "\r\n\r\n")
+            let post = text.hasPrefix("POST")
+            guard parts.count > 1, !post || parts[1].hasSuffix("}") else {
+                if err == nil, !done { self.http(c, Data(text.utf8)) } else { c.cancel() }
+                return
+            }
+            let path = String(text.split(separator: " ")[1])
+            var body = "{}"
+            if post { self.lock.lock(); self._posts.append("\(path) \(parts[1])"); self.lock.unlock() }
+            else if path == "/about" { body = #"{"HardwareVersion":"BirdDog P200A4_A5","HostName":"camera-a"}"# }
+            else if path == "/encodesetup" { body = "{\"VideoFormat\":\"\(self.format)\"}" }
+            let reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            c.send(content: Data(reply.utf8), completion: .contentProcessed { _ in c.cancel() })
+        }
+    }
+}

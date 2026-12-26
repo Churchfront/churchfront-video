@@ -70,7 +70,7 @@ enum ControlTools {
              ["screen": any("Screen name, or aux number (from 1)."), "source": any("Input number or name, a mix name (such as Live stream or Side screens), or M/E 1 / M/E 2 (their program). Add 'preview' for an M/E's preview."),
               "allow_hidden": bool("Required as true to change a screen hidden from volunteers.")], required: ["screen", "source"]),
         tool("run_route_button", "Press one of the volunteer routing buttons, by label.", ["button": str("The button's label.")], required: ["button"]),
-        tool("find_devices", "Find the switcher and cameras on this Mac's network, for first-time setup: ATEM switchers (they answer on UDP 9910), Canon PTZ cameras (their HTTP control page), and everything announcing itself over Bonjour (NDI sources, which include most PTZOptics and BirdDog cameras, Blackmagic devices, device web pages), each with its IP address. Takes about 4 seconds and changes nothing. Then confirm with the person which is which and save it with update_config (atemHost, cameras with name, host, proto and atemInput)."),
+        tool("find_devices", "Find the switcher and cameras on this Mac's network, for first-time setup: ATEM switchers (they answer on UDP 9910), Canon PTZ cameras (their HTTP control page), BirdDog cameras (their web API; proto birdDog for a P200, with video ndi), and everything announcing itself over Bonjour (NDI sources, which include most PTZOptics cameras, Blackmagic devices, device web pages), each with its IP address. Takes about 4 seconds and changes nothing. Then confirm with the person which is which and save it with update_config (atemHost, cameras with name, host, proto and atemInput)."),
         tool("list_ndi_sources", "The NDI sources on the network now, by their exact names, for the ndi field of a volunteer source (a picture for its tile and the Next and Live monitors, such as Churchfront Screens' graphics) or of a key button (a picture with alpha laid over Next and Live when that key is on them, such as Churchfront Screens' lower thirds). Set them with update_config."),
         tool("start_tracking", "Auto tracking: make a camera follow a person, by watching its preview picture (a Canon's own, or for other cameras the NDI picture set for their switcher input). It frames them as a broadcast follow shot: shoulders up, waist up or full length (the shot the camera is closest to unless shot is given), eyes near the upper third, lead room on the side they face or walk toward, eased pan and tilt, and slow zooms to hold the size. Picks the person nearest the middle, or nearest x/y if given (0 to 1 across and down the picture), or with person, someone labelled in the last stage scan, by name, wherever they are in the shot. It keeps to that person by what they look like, so it stays with them when people cross and waits for them after losing sight. Waits up to 4 seconds for someone to be found. Any manual pan, tilt, shot or preset stops tracking; a manual zoom keeps it and holds the new size.",
              ["camera": camera, "shot": choice("Follow shot size.", ["shoulders", "waist", "full"]), "x": num("0 (left) to 1 (right) across the picture."), "y": num("0 (top) to 1 (bottom) down the picture."), "person": str("A name given in the last stage scan (get_status lists them)."), "allow_live": allowLive]),
@@ -92,7 +92,7 @@ enum ControlTools {
              ["camera": camera, "shot": choice("Follow shot size.", ["shoulders", "waist", "full"]), "allow_live": allowLive], required: ["shot"]),
         tool("stop_tracking", "Stop auto tracking on a camera, or on every camera with all: true.", ["camera": camera, "all": bool("Stop every camera.")]),
         tool("camera_home", "Send a camera to its home position (pan and tilt 0).", ["camera": camera, "allow_live": allowLive]),
-        tool("set_exposure", "Set a camera's gain, shutter, iris and/or white balance. Gain, shutter and iris each switch that setting to manual. Units: gain in tenths of a dB on a Canon (65 = 6.5 dB) or a plain level on a VISCA camera (get_status gives gain_unit), shutter as 1/x (60 = 1/60), iris as f-number times 100 (450 = f/4.5). On a VISCA camera, setting any of the three puts all three in manual, holding the other two where they were. auto: true hands gain, shutter and iris back to the camera (VISCA cameras only for now). White balance: auto, daylight, tungsten, or a color temperature in kelvin (4300); higher kelvin looks warmer. Values snap to the nearest the camera accepts; get_status lists them.",
+        tool("set_exposure", "Set a camera's gain, shutter, iris and/or white balance. Gain, shutter and iris each switch that setting to manual. Units: gain in tenths of a dB on a Canon or BirdDog (65 = 6.5 dB) or a plain level on a VISCA camera (get_status gives gain_unit), shutter as 1/x (60 = 1/60), iris as f-number times 100 (450 = f/4.5). On a VISCA camera, setting any of the three puts all three in manual, holding the other two where they were. auto: true hands gain, shutter and iris back to the camera (VISCA cameras only for now). White balance: auto, daylight, tungsten, or a color temperature in kelvin (4300; not on a BirdDog P200); higher kelvin looks warmer. Values snap to the nearest the camera accepts; get_status lists them.",
              ["camera": camera, "gain": int("Tenths of a dB."), "shutter": int("Shutter speed denominator."), "iris": int("f-number times 100."),
               "white_balance": any("auto, daylight, tungsten, or kelvin as a number such as 4300."),
               "auto": bool("Auto exposure: the camera sets gain, shutter and iris itself. Not with gain, shutter or iris."), "allow_live": allowLive]),
@@ -363,6 +363,9 @@ enum ControlTools {
             let x = ptz.exposure[c.id] ?? CameraExposure()
             var e = PTZExposure(gain: snap(a["gain"], x.gainList), shutter: snap(a["shutter"], x.shutterList), iris: snap(a["iris"], x.irisList))
             if let w = a["white_balance"] {
+                if c.proto == .birdDog, intValue(w) != nil {
+                    throw fail("\(c.name) has no color temperature setting. Use auto, daylight or tungsten.")
+                }
                 if let k = snap(w, x.kelvinList) ?? intValue(w) { e.wb = "kelvin"; e.kelvin = k }
                 else if let m = (w as? String)?.lowercased(), ["auto", "daylight", "tungsten"].contains(m) { e.wb = m }
                 else { throw fail("white_balance is auto, daylight, tungsten, or a kelvin number such as 4300.") }
@@ -401,8 +404,10 @@ enum ControlTools {
                 if want.contains("shutter"), let v = x.shutter { e.shutter = snap(v, tx.shutterList) }
                 if want.contains("iris"), let v = x.iris { e.iris = snap(v, tx.irisList) }
                 if want.contains("white_balance") {
-                    if x.wb == "kelvin" || x.wb == nil, let k = x.kelvin { e.wb = "kelvin"; e.kelvin = snap(k, tx.kelvinList) }
-                    else if let m = x.wb { e.wb = m }
+                    if x.wb == "kelvin" || x.wb == nil, let k = x.kelvin {
+                        if t.proto == .birdDog { skipped.append("\(t.name) (white balance: no color temperature setting)") }
+                        else { e.wb = "kelvin"; e.kelvin = snap(k, tx.kelvinList) }
+                    } else if let m = x.wb { e.wb = m }
                 }
                 guard e.hasExposure || e.hasWhiteBalance else { continue }
                 ptz.setExposure(e, camera: t.id)
